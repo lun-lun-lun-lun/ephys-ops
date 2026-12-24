@@ -212,8 +212,20 @@ class ZeroBulkFinnySorter:
             [int(np.argmax(np.abs(self.templates_0[u, self.unit_peak_ch0[u]]))) for u in range(self.n_units)]
         )
 
+        # Stockfish Finny-style pre-tabulated drift LUT (O(1) lookup, zero runtime spline cost!)
+        self._lim_dz = float(min(self.max_drift_um, max(60.0, 0.45 * self.n_channels * self.pitch_um)))
+        self._lut_step = float(max(0.25, self.finny_bucket_um))
+        n_half = int(np.ceil(self._lim_dz / self._lut_step))
+        self._lut_grid = np.arange(-n_half, n_half + 1, dtype=np.float64) * self._lut_step
+        self._lut_dz_min = float(self._lut_grid[0])
+        self._lut_W: Optional[np.ndarray] = None
+        self._lut_dW: Optional[np.ndarray] = None
+        self._lut_peak_ch: Optional[np.ndarray] = None
+        self._build_finny_lut()
+
         # Stockfish Finny-style cached bucket table (only refreshes when drift leaves bucket!)
         self._cached_dz: Optional[float] = None
+        self._cached_gi: int = -1
         self._cached_W: np.ndarray = self.templates_0.copy()
         self._cached_dW_dz: np.ndarray = np.zeros_like(self.templates_0)
         self._cached_energy: np.ndarray = np.sum(self.templates_0 ** 2, axis=(1, 2))
@@ -221,30 +233,48 @@ class ZeroBulkFinnySorter:
         self.finny_refreshes: int = 0
         self.total_macs: int = 0
 
-    def _shift_templates_exact(self, dz_um: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Evaluate shifted templates W(z - dz) and exact Lie derivative dW/d(dz) = -W'(z - dz)."""
-        query_z = self.ch_z - dz_um
-        in_bounds = (query_z >= 0.0) & (query_z <= self.ch_z[-1])
-        W = np.zeros_like(self.templates_0)
-        dW = np.zeros_like(self.templates_0)
-        q_valid = query_z[in_bounds]
+    def _build_finny_lut(self) -> None:
+        """Vectorized one-time Finny spline table construction across all drift buckets."""
+        n_g = len(self._lut_grid)
+        query_mat = self.ch_z[None, :] - self._lut_grid[:, None]  # (G, C)
+        in_b = (query_mat >= 0.0) & (query_mat <= self.ch_z[-1])
+        q_clip = np.clip(query_mat, 0.0, self.ch_z[-1])
+
+        lut_W = np.zeros((n_g, self.n_units, self.n_channels, self.tw), dtype=np.float32)
+        lut_dW = np.zeros_like(lut_W)
+        mask = in_b[:, :, None]
         for u in range(self.n_units):
-            W[u, in_bounds, :] = self._splines[u](q_valid)
-            # d/d(dz) [W_u(z - dz)] = -W_u'(z - dz)
-            dW[u, in_bounds, :] = -self._splines[u](q_valid, 1)
-        return W, dW
+            wu = self._splines[u](q_clip)
+            dwu = -self._splines[u](q_clip, 1)
+            lut_W[:, u] = np.where(mask, wu, 0.0).astype(np.float32)
+            lut_dW[:, u] = np.where(mask, dwu, 0.0).astype(np.float32)
+        lut_pk = np.argmax(np.max(np.abs(lut_W), axis=3), axis=2).astype(np.int32)
+        self._lut_W = np.ascontiguousarray(lut_W)
+        self._lut_dW = np.ascontiguousarray(lut_dW)
+        self._lut_peak_ch = np.ascontiguousarray(lut_pk)
+
+    def _dz_to_gi(self, dz_um: float) -> int:
+        gi = int(round((dz_um - self._lut_dz_min) / self._lut_step))
+        return max(0, min(len(self._lut_grid) - 1, gi))
+
+    def _shift_templates_exact(self, dz_um: float) -> Tuple[np.ndarray, np.ndarray]:
+        """O(1) pre-tabulated spatial Lie-group shift lookup W(z - dz) & dW/d(dz)."""
+        gi = self._dz_to_gi(dz_um)
+        assert self._lut_W is not None and self._lut_dW is not None
+        return self._lut_W[gi].astype(np.float64), self._lut_dW[gi].astype(np.float64)
 
     def _ensure_finny_cache(self, dz_um: float) -> None:
-        """Refresh Finny bucket cache ONLY when drift changes by more than `finny_bucket_um`."""
-        if self._cached_dz is None or abs(dz_um - self._cached_dz) >= self.finny_bucket_um:
-            self._cached_W, self._cached_dW_dz = self._shift_templates_exact(dz_um)
+        """Refresh Finny bucket pointer ONLY when drift changes into a new bucket."""
+        gi = self._dz_to_gi(dz_um)
+        if self._cached_dz is None or gi != self._cached_gi:
+            assert self._lut_W is not None and self._lut_dW is not None and self._lut_peak_ch is not None
+            self._cached_gi = gi
+            self._cached_W = self._lut_W[gi].astype(np.float64)
+            self._cached_dW_dz = self._lut_dW[gi].astype(np.float64)
             self._cached_energy = np.maximum(1e-6, np.sum(self._cached_W ** 2, axis=(1, 2)))
-            self._cached_peak_ch = np.array(
-                [int(np.argmax(np.max(np.abs(self._cached_W[u]), axis=1))) for u in range(self.n_units)]
-            )
-            self._cached_dz = float(dz_um)
+            self._cached_peak_ch = self._lut_peak_ch[gi]
+            self._cached_dz = float(self._lut_grid[gi])
             self.finny_refreshes += 1
-            # Spline evaluation cost: ~6 MACs per non-zero template element
             self.total_macs += int(self.n_units * (2 * self.patch_half_ch + 1) * self.tw * 6)
 
     def _local_candidates(self, center_ch: int) -> List[int]:
@@ -252,74 +282,217 @@ class ZeroBulkFinnySorter:
         cands = [u for u in range(self.n_units) if abs(int(self._cached_peak_ch[u]) - center_ch) <= self.patch_half_ch]
         return cands if cands else list(range(self.n_units))
 
+    def _score_vernier_batch(
+        self,
+        recent_events: List[Tuple[np.ndarray, int, int]],
+        g_indices: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized single-GEMM vernier scoring across ALL candidate drift grid points at once!"""
+        assert self._lut_W is not None and self._lut_peak_ch is not None
+        n_g = len(g_indices)
+        tot_scores = np.zeros(n_g, dtype=np.float64)
+        corr_sums = np.zeros(n_g, dtype=np.float64)
+        hw = self.half_w
+        W_sub_all = self._lut_W[g_indices]        # (G, U, C, tw) float32
+        pk_all = self._lut_peak_ch[g_indices]     # (G, U) int32
+        n_ev = len(recent_events)
+        if n_ev == 0:
+            return tot_scores, corr_sums
+
+        for r_win, t_rel, ch_pk in recent_events:
+            win_len = r_win.shape[1]
+            c_lo = max(0, ch_pk - self.patch_half_ch)
+            c_hi = min(self.n_channels, ch_pk + self.patch_half_ch + 1)
+            n_loc = c_hi - c_lo
+            near = np.abs(pk_all - ch_pk) <= self.patch_half_ch  # (G, U)
+            W_loc = W_sub_all[:, :, c_lo:c_hi, :]  # (G, U, n_loc, tw)
+            en_gu = np.sum(W_loc * W_loc, axis=(2, 3), dtype=np.float64)  # (G, U)
+
+            ev_best_obj = np.zeros(n_g, dtype=np.float64)
+            ev_best_corr = np.zeros(n_g, dtype=np.float64)
+
+            for u in range(self.n_units):
+                g_mask = near[:, u] & (en_gu[:, u] >= 1e3)
+                if not np.any(g_mask):
+                    continue
+                tau_c = t_rel + (hw - int(self.unit_peak_t[u]))
+                t_lo = max(hw, tau_c - 1)
+                t_hi = min(win_len - hw, tau_c + 2)
+                if t_lo >= t_hi:
+                    continue
+                n_l = t_hi - t_lo
+                # Build tiny (n_l, n_loc * tw) matrix -> ONE BLAS GEMM across all active grid points!
+                r_lags = np.empty((n_l, n_loc * self.tw), dtype=np.float32)
+                for idx_l, tau in enumerate(range(t_lo, t_hi)):
+                    r_lags[idx_l] = r_win[c_lo:c_hi, tau - hw : tau + hw + 1].ravel()
+                p_ens = np.maximum(1e-6, np.sum(r_lags * r_lags, axis=1, dtype=np.float64))  # (n_l,)
+
+                W_u = W_loc[g_mask, u].reshape(-1, n_loc * self.tw)  # (G_act, n_loc*tw)
+                en_u = en_gu[g_mask, u]  # (G_act,)
+                dots = (W_u @ r_lags.T).astype(np.float64)  # (G_act, n_l)
+                amps = dots / en_u[:, None]
+                valid = (amps >= 0.62) & (amps <= 1.42)
+                objs = np.where(valid, 2.0 * dots - en_u[:, None], -1e18)
+                best_l = np.argmax(objs, axis=1)
+                row_idx = np.arange(len(en_u))
+                best_o = objs[row_idx, best_l]
+                best_d = dots[row_idx, best_l]
+                best_c = best_d / np.sqrt(p_ens[best_l] * en_u)
+
+                g_ids = np.flatnonzero(g_mask)
+                better = best_o > ev_best_obj[g_ids]
+                if np.any(better):
+                    upd = g_ids[better]
+                    ev_best_obj[upd] = best_o[better]
+                    ev_best_corr[upd] = best_c[better]
+
+            tot_scores += ev_best_obj
+            corr_sums += ev_best_corr
+
+        return tot_scores, corr_sums / float(n_ev)
+
     def _relock_coarse_drift_vernier(
         self,
         recent_events: List[Tuple[np.ndarray, int, int]],
         dz_cur: float,
     ) -> Tuple[float, float]:
-        """Multi-spike spatial vernier relock across the last 3-4 independent event windows!
+        """Multi-spike spatial vernier relock via single-GEMM Finny-LUT coarse sweep."""
+        coarse_step = max(1, int(round(4.0 / self._lut_step)))
+        g_indices = np.arange(0, len(self._lut_grid), coarse_step, dtype=np.int32)
+        tot_scores, mean_corrs = self._score_vernier_batch(recent_events, g_indices)
+        valid = mean_corrs > 0.72
+        self.total_macs += int(len(g_indices) * len(recent_events) * 3 * (2 * self.patch_half_ch + 1) * self.tw)
+        if not np.any(valid):
+            return dz_cur, 0.0
+        masked_scores = np.where(valid, tot_scores, -1e18)
+        best_k = int(np.argmax(masked_scores))
+        return float(self._lut_grid[g_indices[best_k]]), float(mean_corrs[best_k])
 
-        A single spike can alias onto an adjacent neuron separated by ~80 um;
-        evaluating candidate drift `g` jointly across 3-4 recent spikes at distinct
-        probe locations makes unit-aliasing mathematically impossible!
-        """
-        best_dz = dz_cur
-        best_total = -1e18
-        best_mean_corr = 0.0
-        lim = min(self.max_drift_um, max(52.0, 0.45 * self.n_channels * self.pitch_um))
-        n_pts = int(round(2.0 * lim / 4.0)) + 1
-        grid = np.linspace(-lim, lim, n_pts)
+    def _score_local_patch(
+        self,
+        resid: np.ndarray,
+        win_lo: int,
+        win_len: int,
+        ch_peak: int,
+        t_rel: int,
+        c_lo: int,
+        c_hi: int,
+        cands: List[int],
+        last_unit_t: List[int],
+        refract: int,
+    ) -> Tuple[int, float, int, float, float]:
+        """Fast BLAS-GEMM 7-lag template scoring across local candidate units (zero stride-trick overhead)."""
+        hw = self.half_w
+        n_loc = c_hi - c_lo
+        best_obj = 0.0
+        best_u = -1
+        best_tau = t_rel
+        best_amp = 1.0
+        best_corr = 0.0
+        r_loc = resid[c_lo:c_hi]
+        for u in cands:
+            wu = self._cached_W[u, c_lo:c_hi, :]
+            en_u = float(np.sum(wu * wu))
+            if en_u < 1e3:
+                continue
+            tau_c = t_rel + (hw - int(self.unit_peak_t[u]))
+            tau_lo = max(hw, tau_c - 3)
+            tau_hi = min(win_len - hw, tau_c + 4)
+            if tau_lo >= tau_hi:
+                continue
+            n_lags = tau_hi - tau_lo
+            wu_flat = wu.ravel()
+            r_mat = np.empty((n_lags, n_loc * self.tw), dtype=np.float64)
+            for idx_l, tau in enumerate(range(tau_lo, tau_hi)):
+                r_mat[idx_l] = r_loc[:, tau - hw : tau + hw + 1].ravel()
+            dots = r_mat @ wu_flat
+            self.total_macs += int(n_lags * n_loc * self.tw)
+            for idx_l in range(n_lags):
+                dot = float(dots[idx_l])
+                if dot <= 0.0:
+                    continue
+                tau = tau_lo + idx_l
+                if abs((win_lo + tau) - last_unit_t[u]) < refract:
+                    continue
+                amp = dot / en_u
+                if amp < 0.58 or amp > 1.55:
+                    continue
+                obj = 2.0 * dot - en_u
+                if obj > best_obj:
+                    p_en = max(1e-6, float(np.dot(r_mat[idx_l], r_mat[idx_l])))
+                    best_obj = obj
+                    best_u = u
+                    best_tau = tau
+                    best_amp = amp
+                    best_corr = dot / np.sqrt(p_en * en_u)
+        return best_u, best_obj, best_tau, best_amp, best_corr
 
-        for g in grid:
-            W_g, _ = self._shift_templates_exact(float(g))
-            tot_score = 0.0
-            corrs = []
-            for r_win, t_rel, ch_pk in recent_events:
-                win_len = r_win.shape[1]
-                c_lo = max(0, ch_pk - self.patch_half_ch)
-                c_hi = min(self.n_channels, ch_pk + self.patch_half_ch + 1)
-                ev_best_obj = 0.0
-                ev_best_corr = 0.0
-                for u in range(self.n_units):
-                    if abs(int(np.round(self.unit_peak_ch0[u] + g / self.pitch_um)) - ch_pk) > self.patch_half_ch:
-                        continue
-                    tau_c = t_rel + (self.half_w - int(self.unit_peak_t[u]))
-                    wu = W_g[u, c_lo:c_hi, :]
-                    en = float(np.sum(wu ** 2))
-                    if en < 1e3:
-                        continue
-                    for dt_j in (-1, 0, 1):
-                        tau = tau_c + dt_j
-                        if tau - self.half_w < 0 or tau + self.half_w + 1 > win_len:
-                            continue
-                        sub_p = r_win[c_lo:c_hi, tau - self.half_w : tau + self.half_w + 1]
-                        p_en = max(1e-6, float(np.sum(sub_p ** 2)))
-                        dot = float(np.sum(sub_p * wu))
-                        amp = dot / en
-                        if 0.62 <= amp <= 1.42:
-                            corr = dot / np.sqrt(p_en * en)
-                            obj = 2.0 * dot - en
-                            if obj > ev_best_obj:
-                                ev_best_obj = obj
-                                ev_best_corr = float(corr)
-                tot_score += ev_best_obj
-                corrs.append(ev_best_corr)
-
-            mean_c = float(np.mean(corrs)) if corrs else 0.0
-            if tot_score > best_total and mean_c > 0.72:
-                best_total = tot_score
-                best_dz = float(g)
-                best_mean_corr = mean_c
-
-        self.total_macs += int(len(grid) * len(recent_events) * 3 * (2 * self.patch_half_ch + 1) * self.tw)
-        return best_dz, best_mean_corr
-
-    def sort_recording(self, recording: np.ndarray) -> Dict[str, object]:
-        """Run sparse event-driven drift-proof peeling across the full recording."""
+    def sort_recording(self, recording: np.ndarray, use_native: bool = True) -> Dict[str, object]:
+        """Run sparse event-driven drift-proof peeling (auto-dispatches to C11 if compiled!)."""
         t0 = time.perf_counter()
         n_ch, n_t = recording.shape
         self.finny_refreshes = 0
         self.total_macs = 0
+
+        if use_native:
+            from ._native import CSortParams, has_native_c11, native_sort_band_f32
+
+            if has_native_c11():
+                assert self._lut_W is not None and self._lut_dW is not None and self._lut_peak_ch is not None
+                own_lo = int(self.owned_ch_range[0]) if self.owned_ch_range is not None else -1
+                own_hi = int(self.owned_ch_range[1]) if self.owned_ch_range is not None else -1
+                c_params = CSortParams(
+                    n_units=int(self.n_units),
+                    n_channels=int(self.n_channels),
+                    tw=int(self.tw),
+                    n_grid=int(len(self._lut_grid)),
+                    dz_min_um=float(self._lut_dz_min),
+                    dz_step_um=float(self._lut_step),
+                    pitch_um=float(self.pitch_um),
+                    fs_hz=float(self.fs_hz),
+                    patch_half_ch=int(self.patch_half_ch),
+                    detect_thresh_uv=float(self.detect_thresh_uv),
+                    max_peels=int(self.max_peels),
+                    enable_drift=1 if self.enable_drift else 0,
+                    enable_peeling=1 if self.enable_peeling else 0,
+                    owned_ch_lo=own_lo,
+                    owned_ch_hi=own_hi,
+                    max_drift_um=float(self.max_drift_um),
+                )
+                c_res = native_sort_band_f32(
+                    c_params,
+                    self._lut_W,
+                    self._lut_dW,
+                    self._lut_peak_ch,
+                    self.unit_peak_t.astype(np.int32),
+                    recording,
+                )
+                if c_res is not None:
+                    times_c, units_c, drift_trace, refreshes_c, macs_c = c_res
+                    self.finny_refreshes = refreshes_c
+                    self.total_macs = macs_c
+                    detected = sorted(zip(times_c.tolist(), units_c.tolist()), key=lambda x: x[0])
+                    wall_sec = time.perf_counter() - t0
+                    rec_sec = n_t / self.fs_hz
+                    macs_per_sec_64 = self.total_macs / max(1e-6, rec_sec)
+                    macs_per_sec_1024 = macs_per_sec_64 * (1024.0 / float(n_ch))
+                    dense_macs_per_sec_1024 = 256.0 * 11.0 * float(self.tw) * self.fs_hz
+                    return {
+                        "detected_spikes": detected,
+                        "drift_trace_um": drift_trace,
+                        "wall_sec": round(wall_sec, 4),
+                        "realtime_factor": round(rec_sec / max(1e-6, wall_sec), 2),
+                        "finny_refreshes": self.finny_refreshes,
+                        "event_windows": len(detected),
+                        "macs_per_sec_64ch": int(macs_per_sec_64),
+                        "macs_per_sec_1024ch": int(macs_per_sec_1024),
+                        "compute_reduction_vs_dense_x": round(dense_macs_per_sec_1024 / max(1.0, macs_per_sec_1024), 1),
+                        "est_power_mw_1024ch_28nm": round(macs_per_sec_1024 * 10e-12 * 1e3, 3),
+                        "est_power_mw_1024ch_12nm": round(macs_per_sec_1024 * 1e-12 * 1e3, 4),
+                        "dense_power_mw_1024ch_28nm": round(dense_macs_per_sec_1024 * 10e-12 * 1e3, 1),
+                        "sram_kb_1024ch": round((256 * 11 * self.tw * 2 * 2) / 1024.0, 1),
+                        "backend": "c11",
+                    }
 
         # Estimate per-channel robust noise threshold
         noise_est = float(np.median(np.abs(recording[:, ::10])) * 1.4826)
@@ -330,110 +503,59 @@ class ZeroBulkFinnySorter:
         self._ensure_finny_cache(dz_est)
         drift_trace = np.zeros(n_t, dtype=np.float64)
 
-        # Event-driven sparse wake-up scan: locate threshold-crossing blocks
-        # Group crossings within 24 samples into local active event windows (1-4% duty cycle!)
-        max_abs_t = np.max(np.abs(recording), axis=0)
-        # Cost of threshold comparison across channels is comparator-only (1 op/sample/ch)
-        active_mask = max_abs_t >= thr
-        active_idx = np.where(active_mask)[0]
+        # Vectorized active burst segmentation (merge threshold crossings separated by <= 18 samples)
+        active_idx = np.flatnonzero(np.max(np.abs(recording), axis=0) >= thr)
+        if len(active_idx) > 0:
+            splits = np.flatnonzero(np.diff(active_idx) > 18) + 1
+            burst_starts = np.concatenate(([active_idx[0]], active_idx[splits]))
+            burst_ends = np.concatenate((active_idx[splits - 1], [active_idx[-1]]))
+        else:
+            burst_starts = np.empty(0, dtype=np.int64)
+            burst_ends = np.empty(0, dtype=np.int64)
 
-        detected: List[Tuple[int, int]] = []  # (sample_idx, unit_id)
+        detected: List[Tuple[int, int]] = []
         last_unit_t = [-1000] * self.n_units
         refract = int(round(0.0020 * self.fs_hz))
         low_conf_streak = 0
-        # Tiny circular vernier buffer of last 8 event windows (breaks dense-probe unit aliasing!)
         recent_vernier: List[Tuple[np.ndarray, int, int]] = []
         last_audit_t = 0
-        audit_interval = int(round(0.20 * self.fs_hz))  # Lightweight 5 Hz global vernier anti-aliasing check!
-
-        pos = 0
-        n_act = len(active_idx)
+        audit_interval = int(round(0.20 * self.fs_hz))
         n_event_windows = 0
         last_drift_pos = 0
+        hw = self.half_w
 
-        while pos < n_act:
-            t_start = int(active_idx[pos])
-            # Advance to end of contiguous active burst (merge gaps <= 18 samples)
-            t_end = t_start
-            while pos + 1 < n_act and active_idx[pos + 1] - t_end <= 18:
-                pos += 1
-                t_end = int(active_idx[pos])
-            pos += 1
-
-            # Pad local window cleanly for multi-spike peeling
-            win_lo = max(0, t_start - self.half_w - 6)
-            win_hi = min(n_t, t_end + self.half_w + 6)
+        for t_start_v, t_end_v in zip(burst_starts, burst_ends):
+            win_lo = max(0, int(t_start_v) - hw - 6)
+            win_hi = min(n_t, int(t_end_v) + hw + 6)
             win_len = win_hi - win_lo
             if win_len < self.tw:
                 continue
 
-            # Fill drift trace up to current event
             drift_trace[last_drift_pos:win_hi] = dz_est
             last_drift_pos = win_hi
             n_event_windows += 1
 
-            # Copy ONLY the active time slice into a tiny scratch buffer for in-place OMP peeling!
             resid = recording[:, win_lo:win_hi].copy()
             max_iter = self.max_peels if self.enable_peeling else 1
 
             for peel in range(max_iter):
-                # Find peak channel & time inside local residual window
-                abs_r = np.abs(resid)
-                # Avoid border truncation
-                inner = abs_r[:, self.half_w : win_len - self.half_w]
+                inner = np.abs(resid[:, hw : win_len - hw])
                 if inner.size == 0:
                     break
                 flat_max = int(np.argmax(inner))
                 ch_peak = flat_max // inner.shape[1]
-                t_rel = (flat_max % inner.shape[1]) + self.half_w
-                peak_val = float(inner[ch_peak, t_rel - self.half_w])
-                if peak_val < thr * 0.90:
+                t_rel = (flat_max % inner.shape[1]) + hw
+                if float(inner[ch_peak, t_rel - hw]) < thr * 0.90:
                     break
 
-                # Local spatial patch around active contact (Stockfish sparse locality!)
                 c_lo = max(0, ch_peak - self.patch_half_ch)
                 c_hi = min(n_ch, ch_peak + self.patch_half_ch + 1)
                 cands = self._local_candidates(ch_peak)
 
-                # Search temporal window centered on exact unit peak offset (+-2 samples) for O(1) accuracy!
-                best_obj = 0.0
-                best_u = -1
-                best_tau = t_rel
-                best_amp = 1.0
-                best_corr = 0.0
+                best_u, best_obj, best_tau, best_amp, best_corr = self._score_local_patch(
+                    resid, win_lo, win_len, ch_peak, t_rel, c_lo, c_hi, cands, last_unit_t, refract
+                )
 
-                for u in cands:
-                    wu = self._cached_W[u, c_lo:c_hi, :]
-                    en_u = float(np.sum(wu ** 2))
-                    if en_u < 1e3:
-                        continue
-                    tau_c = t_rel + (self.half_w - int(self.unit_peak_t[u]))
-                    tau_lo = max(self.half_w, tau_c - 3)
-                    tau_hi = min(win_len - self.half_w, tau_c + 4)
-                    for tau in range(tau_lo, tau_hi):
-                        global_t = win_lo + tau
-                        if abs(global_t - last_unit_t[u]) < refract:
-                            continue
-                        patch = resid[c_lo:c_hi, tau - self.half_w : tau + self.half_w + 1]
-                        dot = float(np.sum(patch * wu))
-                        self.total_macs += int(patch.size)
-                        if dot <= 0.0:
-                            continue
-                        amp = dot / en_u
-                        if amp < 0.58 or amp > 1.55:
-                            continue
-                        obj = 2.0 * dot - en_u
-                        if obj > best_obj:
-                            p_en = max(1e-6, float(np.sum(patch ** 2)))
-                            corr = dot / np.sqrt(p_en * en_u)
-                            best_obj = obj
-                            best_u = u
-                            best_tau = tau
-                            best_amp = amp
-                            best_corr = corr
-
-                # Maintain 8-spike vernier buffer on peel == 0 ONLY for spikes inside owned_ch_range
-                # (prevents foreign units from adjacent non-rigid bands triggering false drift jumps!)
                 in_owned = (
                     self.owned_ch_range is None
                     or (self.owned_ch_range[0] <= ch_peak < self.owned_ch_range[1])
@@ -443,9 +565,6 @@ class ZeroBulkFinnySorter:
                     if len(recent_vernier) > 8:
                         recent_vernier.pop(0)
 
-                # Trigger multi-spike spatial-temporal vernier check on:
-                #   (a) >=2 consecutive low-confidence matches (abrupt step jump!), OR
-                #   (b) lightweight 5 Hz periodic anti-aliasing audit (catches neighbor-unit swaps!)
                 need_periodic = self.enable_drift and peel == 0 and in_owned and len(recent_vernier) >= 4 and (win_lo - last_audit_t >= audit_interval)
                 need_loss = self.enable_drift and peel == 0 and in_owned and (best_u == -1 or best_corr < 0.78)
                 if need_loss:
@@ -453,64 +572,19 @@ class ZeroBulkFinnySorter:
                 if self.enable_drift and peel == 0 and ((low_conf_streak >= 2 and len(recent_vernier) >= 2) or need_periodic):
                     if need_periodic:
                         last_audit_t = win_lo
-                    # Score ONLY the latest 4 events when reacting to a fresh step jump (don't mix pre-jump!)
                     ver_slice = recent_vernier[-3:] if (low_conf_streak >= 2 and not need_periodic) else recent_vernier
-                    # Evaluate current dz vs best candidate on the vernier slice
                     new_dz, new_corr = self._relock_coarse_drift_vernier(ver_slice, dz_est)
-                    # Check current dz mean correlation on the exact same vernier slice for fair comparison
-                    cur_W = self._cached_W
-                    cur_corrs = []
-                    for r_w, tr_w, cp_w in ver_slice:
-                        cl, ch_i = max(0, cp_w - self.patch_half_ch), min(self.n_channels, cp_w + self.patch_half_ch + 1)
-                        bc = 0.0
-                        for u in range(self.n_units):
-                            if abs(int(self._cached_peak_ch[u]) - cp_w) > self.patch_half_ch:
-                                continue
-                            tc = tr_w + (self.half_w - int(self.unit_peak_t[u]))
-                            if tc - self.half_w < 0 or tc + self.half_w + 1 > r_w.shape[1]:
-                                continue
-                            sp = r_w[cl:ch_i, tc - self.half_w : tc + self.half_w + 1]
-                            wu = cur_W[u, cl:ch_i, :]
-                            en = float(np.sum(wu ** 2))
-                            if en > 1e3:
-                                cval = float(np.sum(sp * wu)) / np.sqrt(max(1e-6, float(np.sum(sp ** 2))) * en)
-                                if cval > bc:
-                                    bc = cval
-                        cur_corrs.append(bc)
-                    cur_mean_c = float(np.mean(cur_corrs)) if cur_corrs else 0.0
+                    _, cur_mc_arr = self._score_vernier_batch(ver_slice, np.array([self._cached_gi], dtype=np.int32))
+                    cur_mean_c = float(cur_mc_arr[0])
 
                     if new_corr >= max(0.76, cur_mean_c + 0.06) and abs(new_dz - dz_est) > 3.0:
                         dz_est = new_dz
                         self._ensure_finny_cache(dz_est)
                         low_conf_streak = 0
                         cands = self._local_candidates(ch_peak)
-                        best_obj = 0.0
-                        best_u = -1
-                        for u in cands:
-                            wu = self._cached_W[u, c_lo:c_hi, :]
-                            en_u = float(np.sum(wu ** 2))
-                            if en_u < 1e3:
-                                continue
-                            tau_c = t_rel + (self.half_w - int(self.unit_peak_t[u]))
-                            tau_lo = max(self.half_w, tau_c - 3)
-                            tau_hi = min(win_len - self.half_w, tau_c + 4)
-                            for tau in range(tau_lo, tau_hi):
-                                global_t = win_lo + tau
-                                if abs(global_t - last_unit_t[u]) < refract:
-                                    continue
-                                patch = resid[c_lo:c_hi, tau - self.half_w : tau + self.half_w + 1]
-                                dot = float(np.sum(patch * wu))
-                                self.total_macs += int(patch.size)
-                                amp = dot / en_u
-                                if 0.58 <= amp <= 1.55:
-                                    obj = 2.0 * dot - en_u
-                                    if obj > best_obj:
-                                        p_en = max(1e-6, float(np.sum(patch ** 2)))
-                                        best_obj = obj
-                                        best_u = u
-                                        best_tau = tau
-                                        best_amp = amp
-                                        best_corr = dot / np.sqrt(p_en * en_u)
+                        best_u, best_obj, best_tau, best_amp, best_corr = self._score_local_patch(
+                            resid, win_lo, win_len, ch_peak, t_rel, c_lo, c_hi, cands, last_unit_t, refract
+                        )
                 if best_u == -1 or best_obj <= 0.0:
                     break
 
@@ -519,9 +593,8 @@ class ZeroBulkFinnySorter:
                 detected.append((global_t, best_u))
                 last_unit_t[best_u] = global_t
 
-                # Closed-form 1D Spatial Optical-Flow Lie-Derivative drift update (clean single spikes!)
                 if self.enable_drift and peel == 0 and best_corr >= 0.72:
-                    patch_full = resid[c_lo:c_hi, best_tau - self.half_w : best_tau + self.half_w + 1]
+                    patch_full = resid[c_lo:c_hi, best_tau - hw : best_tau + hw + 1]
                     wu = self._cached_W[best_u, c_lo:c_hi, :]
                     dwu = self._cached_dW_dz[best_u, c_lo:c_hi, :]
                     err = patch_full - best_amp * wu
@@ -529,15 +602,10 @@ class ZeroBulkFinnySorter:
                     den = float(np.sum((best_amp * dwu) ** 2)) + 1e3
                     self.total_macs += int(2 * patch_full.size)
                     step_dz = float(np.clip(num / den, -8.0, 8.0))
-                    # Fast adaptive gain across all units
-                    lim_dz = min(self.max_drift_um, max(60.0, 0.45 * self.n_channels * self.pitch_um))
-                    dz_est = float(np.clip(dz_est + 0.55 * step_dz, -lim_dz, lim_dz))
+                    dz_est = float(np.clip(dz_est + 0.55 * step_dz, -self._lim_dz, self._lim_dz))
                     self._ensure_finny_cache(dz_est)
 
-                # Peel (subtract) matched neuron's full footprint from local residual -> exposes overlap!
-                sl_t0 = best_tau - self.half_w
-                sl_t1 = best_tau + self.half_w + 1
-                resid[:, sl_t0:sl_t1] -= best_amp * self._cached_W[best_u]
+                resid[:, best_tau - hw : best_tau + hw + 1] -= best_amp * self._cached_W[best_u]
                 self.total_macs += int((c_hi - c_lo) * self.tw)
 
         drift_trace[last_drift_pos:] = dz_est
@@ -614,12 +682,16 @@ class NonRigidFinnySorter:
         self.unit_peak_ch0 = np.array(
             [int(np.argmax(np.max(np.abs(self.templates_0[u]), axis=1))) for u in range(self.n_units)]
         )
-
-    def sort_recording(self, recording: np.ndarray) -> Dict[str, object]:
-        t0 = time.perf_counter()
-        n_ch, n_t = recording.shape
+        # Pre-build per-band Finny-LUT sorters ONCE at init so live streaming chunks pay zero setup!
+        self._edges = np.linspace(0, self.n_channels, self.n_bands + 1).round().astype(int)
+        self._band_centers = np.array(
+            [0.5 * (self._edges[b] + self._edges[b + 1] - 1) for b in range(self.n_bands)],
+            dtype=np.float64,
+        )
+        self._single_sorter: Optional[ZeroBulkFinnySorter] = None
+        self._band_specs: List[Tuple[int, int, int, List[int], ZeroBulkFinnySorter]] = []
         if self.n_bands == 1:
-            base = ZeroBulkFinnySorter(
+            self._single_sorter = ZeroBulkFinnySorter(
                 self.templates_0,
                 pitch_um=self.pitch_um,
                 fs_hz=self.fs_hz,
@@ -628,44 +700,46 @@ class NonRigidFinnySorter:
                 enable_drift=self.enable_drift,
                 enable_peeling=self.enable_peeling,
             )
-            out = base.sort_recording(recording)
+        else:
+            pad = max(self.overlap_ch, int(np.ceil(self.max_drift_um / self.pitch_um)) + 4)
+            for b in range(self.n_bands):
+                c_prim_lo, c_prim_hi = int(self._edges[b]), int(self._edges[b + 1])
+                c_lo = max(0, c_prim_lo - pad)
+                c_hi = min(self.n_channels, c_prim_hi + pad)
+                u_ids = [u for u in range(self.n_units) if c_prim_lo <= int(self.unit_peak_ch0[u]) < c_prim_hi]
+                if not u_ids:
+                    continue
+                sub_tmpl = self.templates_0[u_ids, c_lo:c_hi, :]
+                sorter_b = ZeroBulkFinnySorter(
+                    sub_tmpl,
+                    pitch_um=self.pitch_um,
+                    fs_hz=self.fs_hz,
+                    detect_thresh_uv=self.detect_thresh_uv,
+                    max_drift_um=self.max_drift_um,
+                    enable_drift=self.enable_drift,
+                    enable_peeling=self.enable_peeling,
+                    owned_ch_range=(c_prim_lo - c_lo, c_prim_hi - c_lo),
+                )
+                self._band_specs.append((b, c_lo, c_hi, u_ids, sorter_b))
+
+    def sort_recording(self, recording: np.ndarray, use_native: bool = True) -> Dict[str, object]:
+        t0 = time.perf_counter()
+        n_ch, n_t = recording.shape
+        if self.n_bands == 1:
+            assert self._single_sorter is not None
+            out = self._single_sorter.sort_recording(recording, use_native=use_native)
             out["drift_field_um"] = np.tile(out["drift_trace_um"][None, :], (n_ch, 1))
             return out
 
-        # Partition probe channels into n_bands primary zones with overlap_ch padding for drift safety
-        edges = np.linspace(0, n_ch, self.n_bands + 1).round().astype(int)
-        band_centers = np.array([0.5 * (edges[b] + edges[b + 1] - 1) for b in range(self.n_bands)], dtype=np.float64)
+        band_centers = self._band_centers
         band_drifts = np.zeros((self.n_bands, n_t), dtype=np.float64)
         all_detected: List[Tuple[int, int]] = []
         total_macs = 0
         total_refreshes = 0
 
-        for b in range(self.n_bands):
-            c_prim_lo, c_prim_hi = int(edges[b]), int(edges[b + 1])
-            # Pad spatial slice so units near band boundary stay inside slice under drift
-            pad = max(self.overlap_ch, int(np.ceil(self.max_drift_um / self.pitch_um)) + 4)
-            c_lo = max(0, c_prim_lo - pad)
-            c_hi = min(n_ch, c_prim_hi + pad)
-            # Assign units whose resting peak belongs to this primary band
-            u_ids = [u for u in range(self.n_units) if c_prim_lo <= int(self.unit_peak_ch0[u]) < c_prim_hi]
-            if not u_ids:
-                continue
-            sub_tmpl = self.templates_0[u_ids, c_lo:c_hi, :]
+        for b, c_lo, c_hi, u_ids, sorter_b in self._band_specs:
             sub_rec = recording[c_lo:c_hi, :]
-            # Owned channel zone in local slice coords (blocks neighboring band's drifting spikes!)
-            own_lo = c_prim_lo - c_lo
-            own_hi = c_prim_hi - c_lo
-            sorter_b = ZeroBulkFinnySorter(
-                sub_tmpl,
-                pitch_um=self.pitch_um,
-                fs_hz=self.fs_hz,
-                detect_thresh_uv=self.detect_thresh_uv,
-                max_drift_um=self.max_drift_um,
-                enable_drift=self.enable_drift,
-                enable_peeling=self.enable_peeling,
-                owned_ch_range=(own_lo, own_hi),
-            )
-            res_b = sorter_b.sort_recording(sub_rec)
+            res_b = sorter_b.sort_recording(sub_rec, use_native=use_native)
             band_drifts[b] = res_b["drift_trace_um"]
             total_macs += sorter_b.total_macs
             total_refreshes += int(res_b["finny_refreshes"])
@@ -709,6 +783,7 @@ class NonRigidFinnySorter:
             "realtime_factor": round(rec_sec / max(1e-6, wall_sec), 2),
             "finny_refreshes": total_refreshes,
             "est_power_mw_1024ch_28nm": round(mw_28nm_1024, 3),
+            "dense_power_mw_1024ch_28nm": round(dense_macs_1024 * 10e-12 * 1e3, 1),
             "compute_reduction_vs_dense_x": round(dense_macs_1024 / max(1.0, macs_per_sec_1024), 1),
             "sram_kb_1024ch": round(sram_kb_1024, 1),
         }

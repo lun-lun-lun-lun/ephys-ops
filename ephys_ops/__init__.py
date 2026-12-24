@@ -17,6 +17,7 @@ hardware-budgeted streaming API:
      with automatic SRAM, power (`mW` @ `1,024` ch), and charge-balance safety telemetry.
 """
 
+from ._native import has_native_c11
 from .artifact import (
     BiphasicWarburgEraser,
     JointWarburgSparseEraser,
@@ -26,6 +27,11 @@ from .artifact import (
     baseline_highpass_butter,
     baseline_salpa,
     baseline_smarta_online,
+)
+from .gpu_gw import (
+    detect_gw_device,
+    entropic_gromov_wasserstein_gpu,
+    sinkhorn_ot_gpu,
 )
 from .organoid import (
     GromovWassersteinOrganoidTransfer,
@@ -47,6 +53,10 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "has_native_c11",
+    "detect_gw_device",
+    "entropic_gromov_wasserstein_gpu",
+    "sinkhorn_ot_gpu",
     "BiphasicWarburgEraser",
     "JointWarburgSparseEraser",
     "StimArtifactConfig",

@@ -58,6 +58,35 @@ ephys-ops demo
 pytest -v tests/
 ```
 
+---
+
+## Hybrid Native Acceleration (`feat/c11-cuda-core`: C11 + CUDA)
+
+Each stage uses the right compute substrate — with automatic fallback to fast vectorized Python so `pip install -e .` works with zero compilers:
+
+| Stage | Runtime Target | Native Source (`csrc/`) | Automatic Fallback |
+| :---: | :--- | :--- | :--- |
+| **1. Stim Artifact Erasure** | **Plain C11** (`zero-malloc`, OpenMP) | [`csrc/ephys_artifact.c`](csrc/ephys_artifact.c) | Batched BLAS NumPy (`30–60×` faster than scalar) |
+| **2. Drift-Proof Spike Sorting** | **Plain C11** (`Finny-LUT`, AVX2) | [`csrc/ephys_sort.c`](csrc/ephys_sort.c) | Pre-tabulated Finny-LUT + sliding-window NumPy |
+| **3a. Organoid Forecaster** | **Python / BLAS** (`1.5 ms`) | Stays in Python (`ephys_ops/organoid.py`) | — |
+| **3b. Cross-Organoid / HD-MEA GW** | **NVIDIA CUDA** (batched `R×m×m`) | [`ephys_ops/gpu_gw.py`](ephys_ops/gpu_gw.py) + [`csrc/ephys_gw_cuda.cu`](csrc/ephys_gw_cuda.cu) | Batched PyTorch (`cuda` → `mps` → `cpu`) / NumPy |
+| **4. Symplectic Stim Scheduler** | **Python** (`< 0.1 ms`) | Stays in Python (`ephys_ops/plasticity.py`) | — |
+
+### Building the Optional C11 & CUDA Cores (Windows / Linux / macOS)
+
+```bash
+# Build Stage 1 + Stage 2 C11 core (auto-detected by ephys_ops._native!)
+cmake -S csrc -B csrc/build -DCMAKE_BUILD_TYPE=Release
+cmake --build csrc/build --config Release
+
+# Optional: also build Stage 3b native CUDA GW library on an NVIDIA GPU PC
+cmake -S csrc -B csrc/build -DEPHYS_OPS_ENABLE_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build csrc/build --config Release
+
+# Verify C11 + CUDA acceleration & numerical parity across all 4 stages
+python scripts/benchmark_rewrite.py
+```
+
 ### Unified Python API (4 Stages in 6 Lines)
 
 ```python

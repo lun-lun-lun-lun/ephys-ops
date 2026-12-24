@@ -727,11 +727,17 @@ class GromovWassersteinOrganoidTransfer:
         anchor_trials_b: Optional[List[np.ndarray]] = None,
         anchor_labels_b: Optional[np.ndarray] = None,
         anchor_classes: Optional[List[int]] = None,
+        device: str = "cpu",
     ) -> Tuple[np.ndarray, float]:
-        """Compute Fused GW transport T* from Organoid A -> B using spontaneous geometry + optional subset anchors."""
+        """Compute Fused GW transport T* from Organoid A -> B using spontaneous geometry + optional subset anchors.
+
+        Set `device="cuda"` or `device="auto"` to run Stage 3b optimal transport on GPU (NVIDIA CUDA
+        / Apple Metal MPS) for high-density 500-4,096 ch HD-MEA / chronic Neuropixels remapping.
+        """
         mz = MoriZwanzigBoundaryOperator()
         D_a = mz.extract_intrinsic_memory_distance(spont_a)
         D_b = mz.extract_intrinsic_memory_distance(spont_b)
+        use_gpu_path = device.lower().strip() in ("auto", "cuda", "mps", "metal")
 
         anchor_cost = None
         anchor_w = 0.0
@@ -774,24 +780,44 @@ class GromovWassersteinOrganoidTransfer:
 
             # Sharp Entropic Optimal Transport between aligned 3D intrinsic cortical embeddings!
             cost_3d = np.sum((Z_a[:, None, :] - Z_b_aligned[None, :, :]) ** 2, axis=-1)
-            m_a, m_b = D_a.shape[0], D_b.shape[0]
-            p = np.full(m_a, 1.0 / m_a, dtype=np.float64)
-            q = np.full(m_b, 1.0 / m_b, dtype=np.float64)
-            T = _sinkhorn_log(cost_3d, p, q, eps=0.025, n_iters=100)
-            loss = float(np.sum(cost_3d * T))
+            if use_gpu_path:
+                from .gpu_gw import sinkhorn_ot_gpu
+
+                T, loss = sinkhorn_ot_gpu(cost_3d, eps=0.025, n_iters=100, device=device)
+            else:
+                m_a, m_b = D_a.shape[0], D_b.shape[0]
+                p = np.full(m_a, 1.0 / m_a, dtype=np.float64)
+                q = np.full(m_b, 1.0 / m_b, dtype=np.float64)
+                T = _sinkhorn_log(cost_3d, p, q, eps=0.025, n_iters=100)
+                loss = float(np.sum(cost_3d * T))
             self.T_map = T
             return T, loss
 
-        T, loss = entropic_gromov_wasserstein(
-            D_a,
-            D_b,
-            eps=self.eps,
-            n_outer=50,
-            n_restarts=18,
-            seed=7,
-            anchor_cost=anchor_cost,
-            anchor_weight=anchor_w,
-        )
+        if use_gpu_path:
+            from .gpu_gw import entropic_gromov_wasserstein_gpu
+
+            T, loss = entropic_gromov_wasserstein_gpu(
+                D_a,
+                D_b,
+                eps=self.eps,
+                n_outer=50,
+                n_restarts=18,
+                seed=7,
+                anchor_cost=anchor_cost,
+                anchor_weight=anchor_w,
+                device=device,
+            )
+        else:
+            T, loss = entropic_gromov_wasserstein(
+                D_a,
+                D_b,
+                eps=self.eps,
+                n_outer=50,
+                n_restarts=18,
+                seed=7,
+                anchor_cost=anchor_cost,
+                anchor_weight=anchor_w,
+            )
         self.T_map = T
         return T, loss
 

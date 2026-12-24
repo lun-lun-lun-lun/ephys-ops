@@ -98,15 +98,9 @@ class ClosedLoopEphysFrontEnd:
                 if p0 < 0 or p0 + window_samples > n_t:
                     continue
                 seg = cleaned[:, p0 : p0 + window_samples]
-                if spatial_common_mode:
-                    cleaned[:, p0 : p0 + window_samples] = self.eraser.erase_array_pulse(
-                        seg, sat_idx=sat_blank_samples, spatial_common_mode=True
-                    )
-                else:
-                    for ch in range(n_ch):
-                        cleaned[ch, p0 : p0 + window_samples], _ = self.eraser.erase_single_trace(
-                            seg[ch], sat_idx=sat_blank_samples
-                        )
+                cleaned[:, p0 : p0 + window_samples] = self.eraser.erase_array_pulse(
+                    seg, sat_idx=sat_blank_samples, spatial_common_mode=spatial_common_mode
+                )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return cleaned, elapsed_ms
 

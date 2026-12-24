@@ -168,3 +168,48 @@ def test_stage4_charge_balance_and_end_to_end_closed_loop_pipeline():
     assert b.artifact_sram_bytes < 1024
     assert b.meets_15mw_implant_budget is True
     assert b.strictly_charge_balanced is True
+
+
+def test_stage1_batched_exact_parity_with_scalar():
+    """Vectorized batched Stage 1 eraser must match single-channel reference to machine tolerance."""
+    fs = 30_000.0
+    rng = np.random.default_rng(77)
+    t_ms = np.arange(150) * (1000.0 / fs)
+    art = 900.0 * np.exp(-np.maximum(0.0, t_ms - t_ms[22]) / 0.35) - 260.0 * np.exp(-np.maximum(0.0, t_ms - t_ms[22]) / 2.2)
+    spike = make_biphasic_spike(fs, amp_uv=160.0, width_ms=0.80)
+    arr = np.tile(art[None, :], (16, 1)) + rng.normal(0.0, 9.0, size=(16, 150))
+    for ch in (1, 5, 11):
+        arr[ch, 48 : 48 + len(spike)] += spike
+
+    wb = JointWarburgSparseEraser(fs_hz=fs)
+    clean_batch = wb.erase_array_pulse(arr, sat_idx=22, spatial_common_mode=False, use_native=False)
+    clean_scalar = np.stack([wb.erase_single_trace(arr[ch], sat_idx=22)[0] for ch in range(16)], axis=0)
+    max_diff = float(np.max(np.abs(clean_batch - clean_scalar)))
+    assert max_diff < 1e-6, f"Stage 1 batched vs scalar mismatch: {max_diff:.3e} uV"
+
+
+def test_stage3b_gpu_gw_parity_and_marginals():
+    """Stage 3b batched GPU/CUDA Gromov-Wasserstein must match CPU loss & exact doubly-stochastic marginals."""
+    from ephys_ops import detect_gw_device, entropic_gromov_wasserstein_gpu, sinkhorn_ot_gpu
+
+    assert detect_gw_device("auto") in ("cuda", "mps", "cpu")
+    assert detect_gw_device("cpu") == "cpu"
+
+    rng = np.random.default_rng(123)
+    pts_a = rng.standard_normal((18, 3))
+    pts_b = pts_a[rng.permutation(18)] + rng.normal(0.0, 0.05, size=(18, 3))
+    D_a = np.linalg.norm(pts_a[:, None, :] - pts_a[None, :, :], axis=-1)
+    D_b = np.linalg.norm(pts_b[:, None, :] - pts_b[None, :, :], axis=-1)
+
+    T_cpu, loss_cpu = entropic_gromov_wasserstein(D_a, D_b, eps=0.08, n_outer=35, n_restarts=8, seed=5)
+    T_gpu, loss_gpu = entropic_gromov_wasserstein_gpu(D_a, D_b, eps=0.08, n_outer=35, n_restarts=8, seed=5, device="auto")
+
+    assert T_gpu.shape == (18, 18) and np.isfinite(loss_gpu)
+    assert float(np.max(np.abs(T_gpu.sum(axis=1) - 1.0 / 18.0))) < 1e-3
+    assert float(np.max(np.abs(T_gpu.sum(axis=0) - 1.0 / 18.0))) < 1e-3
+    assert abs(loss_gpu - loss_cpu) < 0.05, f"Stage 3b GPU vs CPU GW loss mismatch: {loss_gpu:.4f} vs {loss_cpu:.4f}"
+
+    cost = np.sum((pts_a[:, None, :] - pts_b[None, :, :]) ** 2, axis=-1)
+    T_ot, ot_loss = sinkhorn_ot_gpu(cost, eps=0.05, n_iters=80, device="auto")
+    assert T_ot.shape == (18, 18) and np.isfinite(ot_loss)
+    assert float(np.max(np.abs(T_ot.sum(axis=1) - 1.0 / 18.0))) < 1e-3
