@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ephys-ops"
+version = "0.1.0"
+description = "Zero-training physics-first closed-loop front-end SDK for implantable BCIs, Neuropixels probes, and living brain-organoid biocomputers."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Laeron Lewis", email = "laeron.lewis@queensu.ca"}
+]
+keywords = [
+    "electrophysiology",
+    "brain-computer-interface",
+    "stimulation-artifact-removal",
+    "spike-sorting",
+    "neuropixels",
+    "brain-organoids",
+    "biocomputing",
+    "mori-zwanzig",
+    "gromov-wasserstein",
+    "closed-loop-neurotech",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+demos = ["matplotlib>=3.8", "opencv-python>=4.8", "pillow>=10.0", "h5py>=3.10"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ephys-ops = "ephys_ops.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/lun-lun-lun-lun/ephys-ops"
+Repository = "https://github.com/lun-lun-lun-lun/ephys-ops"
+Issues = "https://github.com/lun-lun-lun-lun/ephys-ops/issues"
+
+[tool.setuptools.packages.find]
+include = ["ephys_ops*"]

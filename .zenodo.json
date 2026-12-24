@@ -1,0 +1,25 @@
+{
+  "title": "ephys-ops: Zero-Training Operator-First Closed-Loop Front-End SDK for BCIs, Neuropixels, and Living Brain Organoids",
+  "description": "Open-source Apache-2.0 electrophysiology and biocomputing front-end chaining four zero-backprop, physics-first real-time operators: (1) JointWarburgSparseEraser (492 B SRAM) for sub-millisecond stimulation artifact erasure preserving time-locked evoked spikes (2.9x F1 over offline ERAASR on real macaque motor cortex, +0.249 F1 over a 12.8K-param 1D-CNN under OOD polarity/impedance drift); (2) NonRigidFinnySorter (2.18 mW @ 1,024 ch) for <100 ms non-rigid probe drift & overlapping-spike sorting (3.1x post-jump recall over 2s-batch Kilosort 4-style registration on real IBL Neuropixels 1.0); (3) NonlinearVolterraMoriZwanzig (161 ms CPU, 0 backprop) + GromovWassersteinOrganoidTransfer matching a PyTorch GRU (99.9%) across 5 real living human brain organoids (DANDI 001603); and (4) strictly charge-balanced biphasic symplectic MEA stimulation scheduling compatible with FinalSpark, Cortical Labs CL1, and MaxWell HD-MEAs.",
+  "upload_type": "software",
+  "license": "Apache-2.0",
+  "creators": [
+    {
+      "name": "Lewis, Laeron",
+      "affiliation": "Queen's University",
+      "orcid": "0009-0004-5418-4965"
+    }
+  ],
+  "keywords": [
+    "electrophysiology",
+    "brain-computer interface",
+    "stimulation artifact removal",
+    "spike sorting",
+    "Neuropixels",
+    "brain organoids",
+    "biocomputing",
+    "Mori-Zwanzig",
+    "Gromov-Wasserstein",
+    "closed-loop neuroscience"
+  ]
+}

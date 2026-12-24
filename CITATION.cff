@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use ephys-ops in your research or neural interface stack, please cite it as below."
+type: software
+title: "ephys-ops: Zero-Training Operator-First Closed-Loop Front-End SDK for BCIs, Neuropixels, and Living Brain Organoids"
+authors:
+  - family-names: "Lewis"
+    given-names: "Laeron"
+    affiliation: "Queen's University"
+    orcid: "https://orcid.org/0009-0004-5418-4965"
+repository-code: "https://github.com/lun-lun-lun-lun/ephys-ops"
+url: "https://github.com/lun-lun-lun-lun/ephys-ops"
+license: "Apache-2.0"
+version: "0.1.0"
+date-released: "2026-12-24"
+keywords:
+  - "electrophysiology"
+  - "brain-computer-interface"
+  - "spike-sorting"
+  - "stimulation-artifact"
+  - "brain-organoids"
+  - "biocomputing"

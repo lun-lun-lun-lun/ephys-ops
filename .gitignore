@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+.cache/
+dist/
+build/
+data/
+*.h5
+*.hdf5
+*.nwb
+*.bin
+*.mat
+.DS_Store
