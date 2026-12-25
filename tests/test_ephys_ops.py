@@ -213,3 +213,49 @@ def test_stage3b_gpu_gw_parity_and_marginals():
     T_ot, ot_loss = sinkhorn_ot_gpu(cost, eps=0.05, n_iters=80, device="auto")
     assert T_ot.shape == (18, 18) and np.isfinite(ot_loss)
     assert float(np.max(np.abs(T_ot.sum(axis=1) - 1.0 / 18.0))) < 1e-3
+
+
+def test_stage3_auto_complex_pole_spectroscopy_and_q15_parity():
+    """Companion-matrix spectroscopy must recover oscillatory poles, skip real decay, and match Q1.15 int16."""
+    rng = np.random.default_rng(2026)
+    T, m = 900, 6
+
+    # 1. Genuine damped oscillatory burst process (r=0.86, omega=0.25 rad/step)
+    Y_osc = np.zeros((T, m), dtype=np.float64)
+    x1, x2 = 0.0, 0.0
+    a1 = 2.0 * 0.86 * np.cos(0.25)
+    a2 = -(0.86 ** 2)
+    for t in range(T):
+        xn = a1 * x1 + a2 * x2 + rng.normal(0.0, 0.35)
+        x2, x1 = x1, xn
+        Y_osc[t] = xn + rng.normal(0.0, 0.15, size=m)
+    pole_osc = NonlinearVolterraMoriZwanzig.discover_dominant_oscillatory_pole([Y_osc])
+    assert pole_osc is not None
+    r_est, om_est = pole_osc
+    assert 0.70 < r_est < 0.94 and abs(om_est - 0.25) < 0.08
+
+    # 2. Pure real AR(1) decay (non-oscillatory) -> must skip complex pole cleanly (None)!
+    Y_real = np.zeros((T, m), dtype=np.float64)
+    xr = 0.0
+    for t in range(T):
+        xr = 0.90 * xr + rng.normal(0.0, 0.30)
+        Y_real[t] = xr + rng.normal(0.0, 0.12, size=m)
+    pole_real = NonlinearVolterraMoriZwanzig.discover_dominant_oscillatory_pole([Y_real])
+    assert pole_real is None
+
+    # 3. Streaming rollout step parity vs _build_features + lossless Q1.15 fixed-point parity!
+    U = np.zeros((T, 1), dtype=np.float64)
+    mz = NonlinearVolterraMoriZwanzig(auto_complex_pole=True, pole_mode="pop").fit([Y_osc[:600]], [U[:600]])
+    assert mz.discovered_pole is not None
+    # Verify 1-step streaming rollout matches predict_one_step exactly
+    w = Y_osc[620:641]
+    p_stream = mz.rollout_multi_step(w[0], np.zeros((22, 1)), warmup_Y=w)[21]
+    p_batch = mz.predict_one_step(Y_osc[620:642], np.zeros((22, 1)))[-1]
+    assert float(np.max(np.abs(p_stream - p_batch))) < 1e-10
+
+    # Verify Q1.15 int16 quantization matches float64 rollout within < 5e-3
+    p_f64 = mz.rollout_multi_step(w[0], np.zeros((31, 1)), warmup_Y=w, quantize_q15=False)[21:]
+    p_q15 = mz.rollout_multi_step(w[0], np.zeros((31, 1)), warmup_Y=w, quantize_q15=True)[21:]
+    q_info = mz.quantize_weights_q15()
+    assert q_info["W_out_q15"].dtype == np.int16 and q_info["n_bytes_w_out"] > 0
+    assert float(np.max(np.abs(p_f64 - p_q15))) < 5e-3

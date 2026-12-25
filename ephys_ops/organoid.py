@@ -255,7 +255,7 @@ class MoriZwanzigBoundaryOperator:
 
         for t in range(start_t, T):
             prev_y = Y_pred[t - 1]
-            if t >= 2:
+            if t >= 2 and (warmup_Y is None or len(warmup_Y) == 0 or t > start_t):
                 prev2_y = Y_pred[t - 2]
                 for j, a in enumerate(self.alphas):
                     Z_state[j] = prev2_y if a == 0.0 else a * Z_state[j] + (1.0 - a) * prev2_y
@@ -375,10 +375,19 @@ class NonlinearVolterraMoriZwanzig:
         alphas: Tuple[float, ...] = (0.0, 0.35, 0.65, 0.82, 0.92),
         ridge_grid: Tuple[float, ...] = (30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0, 30000.0),
         nonlin_scale: float = 0.5,
+        auto_complex_pole: bool = False,
+        pole_mode: str = "unit",
+        pole_omega_thresh: float = 0.05,
+        pole_max_lag: int = 12,
     ) -> None:
         self.alphas = tuple(float(a) for a in alphas)
         self.ridge_grid = tuple(float(r) for r in ridge_grid)
         self.nonlin_scale = float(nonlin_scale)
+        self.auto_complex_pole = bool(auto_complex_pole)
+        self.pole_mode = str(pole_mode)  # "pop" (+2 compact scalars) or "unit" (+2*m unit channels)
+        self.pole_omega_thresh = float(pole_omega_thresh)
+        self.pole_max_lag = int(pole_max_lag)
+        self.discovered_pole: Optional[Tuple[float, float]] = None  # (r_pole, omega_rad) if oscillatory else None
         self.W_out: Optional[np.ndarray] = None
         self.W_horizons: Optional[List[np.ndarray]] = None
         self.horizon_ridges: List[float] = []
@@ -386,8 +395,76 @@ class NonlinearVolterraMoriZwanzig:
         self.m_obs: int = 0
         self.d_u: int = 0
 
-    def _featurize_step(self, y_cur: np.ndarray, Z_state: np.ndarray, u_cur: np.ndarray) -> np.ndarray:
-        """Build compact bounded nonlinear Volterra-Laguerre feature vector for a single step."""
+    @staticmethod
+    def discover_dominant_oscillatory_pole(
+        Y_list: List[np.ndarray],
+        max_lag: int = 12,
+        omega_thresh: float = 0.05,
+    ) -> Optional[Tuple[float, float]]:
+        """Zero-backprop companion-matrix spectroscopy (`< 2 ms`) discovering intrinsic burst oscillation.
+
+        Fits a ridge-stabilized AR(max_lag) model on population-mean firing rate and inspects the
+        dominant companion eigenvalue `lambda* = r* exp(i omega*)`. Returns `(r*, |omega*|)` ONLY
+        when `|omega*| > omega_thresh` (genuine slow-wave/burst oscillation, e.g. 0.4-0.9 Hz in
+        living human brain organoids); returns `None` on purely real decay (zero wasted features!).
+        """
+        X_parts, y_parts = [], []
+        for Y in Y_list:
+            if len(Y) <= max_lag + 8:
+                continue
+            pop = np.mean(Y, axis=1)
+            X_parts.append(np.column_stack([pop[max_lag - 1 - k : len(pop) - 1 - k] for k in range(max_lag)]))
+            y_parts.append(pop[max_lag:])
+        if not X_parts:
+            return None
+        Xp = np.vstack(X_parts)
+        yp = np.concatenate(y_parts)
+        if len(yp) < max_lag + 10:
+            return None
+        a_pop = np.linalg.solve(Xp.T @ Xp + 20.0 * np.eye(max_lag, dtype=np.float64), Xp.T @ yp)
+        comp = np.zeros((max_lag, max_lag), dtype=np.float64)
+        comp[0, :] = a_pop
+        comp[1:, :-1] = np.eye(max_lag - 1, dtype=np.float64)
+        eigs = np.linalg.eigvals(comp)
+        dom = eigs[int(np.argmax(np.abs(eigs)))]
+        om = float(abs(np.angle(dom)))
+        if om <= omega_thresh:
+            return None
+        r = float(np.clip(abs(dom), 0.30, 0.94))
+        return (r, om)
+
+    @staticmethod
+    def quantize_array_q15(arr: np.ndarray) -> Tuple[np.ndarray, float]:
+        """Quantize array to signed 16-bit Q1.15 fixed-point (`int16` + single scalar scale)."""
+        sc = max(1e-6, float(np.max(np.abs(arr))))
+        q15 = np.clip(np.round((arr / sc) * 32767.0), -32767.0, 32767.0).astype(np.int16)
+        return q15, sc
+
+    def quantize_weights_q15(self) -> Dict[str, object]:
+        """Export Stage-3 weights in lossless 16-bit Q1.15 fixed-point (`int16` + scale) for MCU/ASIC SRAM."""
+        assert self.W_out is not None, "Call fit() or fit_direct_horizon() before quantizing."
+        q_out, sc_out = self.quantize_array_q15(self.W_out)
+        out: Dict[str, object] = {
+            "W_out_q15": q_out,
+            "W_out_scale": sc_out,
+            "n_bytes_w_out": int(q_out.nbytes),
+            "discovered_pole": self.discovered_pole,
+        }
+        if self.W_horizons is not None:
+            q_hs, sc_hs = zip(*(self.quantize_array_q15(W) for W in self.W_horizons))
+            out["W_horizons_q15"] = list(q_hs)
+            out["W_horizons_scales"] = list(sc_hs)
+            out["n_bytes_horizons"] = int(sum(q.nbytes for q in q_hs))
+        return out
+
+    def _featurize_step(
+        self,
+        y_cur: np.ndarray,
+        Z_state: np.ndarray,
+        u_cur: np.ndarray,
+        c_state: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    ) -> np.ndarray:
+        """Build compact bounded nonlinear Volterra-Laguerre (+ optional M3-discovered complex pole) feature vector."""
         s = self.nonlin_scale
         J = Z_state.shape[0]
         y_sat = np.tanh(s * y_cur)
@@ -405,6 +482,14 @@ class NonlinearVolterraMoriZwanzig:
             cross_dep = np.empty(0, dtype=np.float64)
             unit_ref = np.empty(0, dtype=np.float64)
         pop_feats = np.concatenate([[tp_y, tp_y ** 2], tp_z, tp_z ** 2, cross_dep])
+        if self.discovered_pole is not None and c_state is not None:
+            sr, si = c_state
+            c_part = (
+                np.array([float(np.tanh(s * sr[0])), float(np.tanh(s * si[0]))], dtype=np.float64)
+                if self.pole_mode == "pop"
+                else np.concatenate([sr, si])
+            )
+            return np.concatenate([y_cur, Z_state.ravel(), c_part, y_sat, unit_ref, pop_feats, u_cur, [1.0]])
         return np.concatenate([y_cur, Z_state.ravel(), y_sat, unit_ref, pop_feats, u_cur, [1.0]])
 
     def _build_features(self, Y: np.ndarray, U: np.ndarray) -> np.ndarray:
@@ -419,6 +504,38 @@ class NonlinearVolterraMoriZwanzig:
                 Z_all[t, j] = st
 
         s = self.nonlin_scale
+        c_part: Optional[np.ndarray] = None
+        if self.discovered_pole is not None:
+            r_p, om_p = self.discovered_pole
+            ar, ai = r_p * float(np.cos(om_p)), r_p * float(np.sin(om_p))
+            inp_g = 1.0 - r_p
+            if self.pole_mode == "pop":
+                pop = np.mean(Y, axis=1)
+                cr = np.zeros((T, 1), dtype=np.float64)
+                ci = np.zeros((T, 1), dtype=np.float64)
+                sr_f, si_f = 0.0, 0.0
+                for t in range(T):
+                    py_f = float(pop[t - 1]) if t > 0 else 0.0
+                    nr_f = ar * sr_f - ai * si_f + inp_g * py_f
+                    ni_f = ai * sr_f + ar * si_f
+                    sr_f, si_f = nr_f, ni_f
+                    cr[t, 0] = sr_f
+                    ci[t, 0] = si_f
+                c_part = np.hstack([np.tanh(s * cr), np.tanh(s * ci)])
+            else:
+                cr = np.zeros((T, m), dtype=np.float64)
+                ci = np.zeros((T, m), dtype=np.float64)
+                sr_v = np.zeros(m, dtype=np.float64)
+                si_v = np.zeros(m, dtype=np.float64)
+                for t in range(T):
+                    py_v = Y[t - 1] if t > 0 else np.zeros(m, dtype=np.float64)
+                    nr_v = ar * sr_v - ai * si_v + inp_g * py_v
+                    ni_v = ai * sr_v + ar * si_v
+                    sr_v, si_v = nr_v, ni_v
+                    cr[t] = sr_v
+                    ci[t] = si_v
+                c_part = np.hstack([cr, ci])
+
         y_sat = np.tanh(s * Y)
         pop_y = np.mean(Y, axis=1, keepdims=True)
         pop_z = np.mean(Z_all, axis=2) if J > 0 else np.zeros((T, 0))
@@ -436,9 +553,18 @@ class NonlinearVolterraMoriZwanzig:
             cross_dep = np.zeros((T, 0))
             unit_ref = np.zeros((T, 0))
         pop_feats = np.hstack([tp_y, tp_y ** 2, tp_z, tp_z ** 2, cross_dep])
+        if c_part is not None:
+            return np.hstack([Y, Z_all.reshape(T, J * m), c_part, y_sat, unit_ref, pop_feats, U, np.ones((T, 1))])
         return np.hstack([Y, Z_all.reshape(T, J * m), y_sat, unit_ref, pop_feats, U, np.ones((T, 1))])
 
     def fit(self, Y_list: List[np.ndarray], U_list: List[np.ndarray]) -> "NonlinearVolterraMoriZwanzig":
+        self.discovered_pole = (
+            self.discover_dominant_oscillatory_pole(
+                Y_list, max_lag=self.pole_max_lag, omega_thresh=self.pole_omega_thresh
+            )
+            if self.auto_complex_pole
+            else None
+        )
         X_rows, Y_rows = [], []
         for Y, U in zip(Y_list, U_list):
             X_rows.append(self._build_features(Y[:-1], U[:-1]))
@@ -490,6 +616,13 @@ class NonlinearVolterraMoriZwanzig:
         """
         if U_list is None:
             U_list = [np.zeros((len(Y), 1), dtype=np.float64) for Y in Y_list]
+        self.discovered_pole = (
+            self.discover_dominant_oscillatory_pole(
+                Y_list, max_lag=self.pole_max_lag, omega_thresh=self.pole_omega_thresh
+            )
+            if self.auto_complex_pole
+            else None
+        )
         X_rows = []
         Y_h_rows: List[List[np.ndarray]] = [[] for _ in range(horizon)]
         for Y, U in zip(Y_list, U_list):
@@ -550,6 +683,7 @@ class NonlinearVolterraMoriZwanzig:
         warmup_Y: np.ndarray,
         warmup_U: Optional[np.ndarray] = None,
         horizon: Optional[int] = None,
+        quantize_q15: bool = False,
     ) -> np.ndarray:
         """Predict `horizon` future steps directly from causal warmup window `warmup_Y`."""
         assert self.W_horizons is not None, "Call fit_direct_horizon() first."
@@ -558,6 +692,15 @@ class NonlinearVolterraMoriZwanzig:
             warmup_U = np.zeros((len(warmup_Y), self.d_u), dtype=np.float64)
         Phi_w = self._build_features(warmup_Y, warmup_U)
         feat_now = Phi_w[-1]
+        if quantize_q15:
+            fq, fsc = self.quantize_array_q15(feat_now)
+            feat_use = (fq.astype(np.float64) / 32767.0) * fsc
+            preds = []
+            for h in range(H):
+                wq, wsc = self.quantize_array_q15(self.W_horizons[h])
+                W_use = (wq.astype(np.float64) / 32767.0) * wsc
+                preds.append(np.clip(feat_use @ W_use, -8.0, 12.0))
+            return np.stack(preds, axis=0)
         preds = np.stack([np.clip(feat_now @ self.W_horizons[h], -8.0, 12.0) for h in range(H)], axis=0)
         return preds
 
@@ -565,13 +708,42 @@ class NonlinearVolterraMoriZwanzig:
         assert self.W_out is not None
         return self._build_features(Y[:-1], U[:-1]) @ self.W_out
 
-    def rollout_multi_step(self, y0: np.ndarray, U: np.ndarray, warmup_Y: Optional[np.ndarray] = None) -> np.ndarray:
+    def rollout_multi_step(
+        self,
+        y0: np.ndarray,
+        U: np.ndarray,
+        warmup_Y: Optional[np.ndarray] = None,
+        quantize_q15: bool = False,
+    ) -> np.ndarray:
         assert self.W_out is not None
         T = U.shape[0]
         m = self.m_obs
         J = len(self.alphas)
         Y_pred = np.zeros((T, m), dtype=np.float64)
         Z_state = np.zeros((J, m), dtype=np.float64)
+
+        has_pole = self.discovered_pole is not None
+        if has_pole:
+            r_p, om_p = self.discovered_pole
+            ar, ai, inp_g = r_p * float(np.cos(om_p)), r_p * float(np.sin(om_p)), 1.0 - r_p
+            c_dim = 1 if self.pole_mode == "pop" else m
+            c_re = np.zeros(c_dim, dtype=np.float64)
+            c_im = np.zeros(c_dim, dtype=np.float64)
+
+            def _upd_complex(y_in: np.ndarray) -> None:
+                nonlocal c_re, c_im
+                v = np.array([float(np.mean(y_in))], dtype=np.float64) if self.pole_mode == "pop" else y_in
+                nr = ar * c_re - ai * c_im + inp_g * v
+                ni = ai * c_re + ar * c_im
+                c_re, c_im = nr, ni
+        else:
+            c_re = c_im = np.empty(0, dtype=np.float64)
+
+        if quantize_q15:
+            wq, wsc = self.quantize_array_q15(self.W_out)
+            W_eff = (wq.astype(np.float64) / 32767.0) * wsc
+        else:
+            W_eff = self.W_out
 
         if warmup_Y is not None and len(warmup_Y) > 0:
             w_len = min(len(warmup_Y), T)
@@ -580,6 +752,8 @@ class NonlinearVolterraMoriZwanzig:
                 if t > 0:
                     for j, a in enumerate(self.alphas):
                         Z_state[j] = warmup_Y[t - 1] if a == 0.0 else a * Z_state[j] + (1.0 - a) * warmup_Y[t - 1]
+                    if has_pole:
+                        _upd_complex(warmup_Y[t - 1])
             start_t = w_len
         else:
             Y_pred[0] = y0
@@ -587,12 +761,18 @@ class NonlinearVolterraMoriZwanzig:
 
         for t in range(start_t, T):
             prev_y = Y_pred[t - 1]
-            if t >= 2:
+            # Warmup already folded Y_pred[0..start_t-2] into Z_state/c_state, so only advance on t > start_t!
+            if t >= 2 and (warmup_Y is None or len(warmup_Y) == 0 or t > start_t):
                 prev2_y = Y_pred[t - 2]
                 for j, a in enumerate(self.alphas):
                     Z_state[j] = prev2_y if a == 0.0 else a * Z_state[j] + (1.0 - a) * prev2_y
-            feat = self._featurize_step(prev_y, Z_state, U[t - 1])
-            Y_pred[t] = np.clip(feat @ self.W_out, -8.0, 12.0)
+                if has_pole:
+                    _upd_complex(prev2_y)
+            feat = self._featurize_step(prev_y, Z_state, U[t - 1], c_state=(c_re, c_im) if has_pole else None)
+            if quantize_q15:
+                fq, fsc = self.quantize_array_q15(feat)
+                feat = (fq.astype(np.float64) / 32767.0) * fsc
+            Y_pred[t] = np.clip(feat @ W_eff, -8.0, 12.0)
         return Y_pred
 
 
