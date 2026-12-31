@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ephys-ops"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-training physics-first closed-loop front-end SDK for implantable BCIs, Neuropixels probes, and living brain-organoid biocomputers."
 readme = "README.md"
 license = {text = "Apache-2.0"}

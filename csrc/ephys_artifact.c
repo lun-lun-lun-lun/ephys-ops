@@ -544,8 +544,8 @@ EPHYS_API int32_t ephys_artifact_erase_array_f32(
                     double G[EPHYS_MAX_K * EPHYS_MAX_K];
                     double rhs[EPHYS_MAX_K];
                     double c[EPHYS_MAX_K];
-                    memset(G, 0, sizeof(double) * (size_t)(K * K));
-                    memset(rhs, 0, sizeof(double) * (size_t)K);
+                    memset(G, 0, sizeof(G));
+                    memset(rhs, 0, sizeof(rhs));
                     for (int32_t t = 0; t < L; ++t) {
                         if (!cm_valid[t]) continue;
                         const double *row = A + (size_t)t * (size_t)K;
@@ -705,8 +705,8 @@ EPHYS_API int32_t ephys_artifact_erase_array_perch_f32(
                     double G[EPHYS_MAX_K * EPHYS_MAX_K];
                     double rhs[EPHYS_MAX_K];
                     double c_coef[EPHYS_MAX_K];
-                    memset(G, 0, sizeof(double) * (size_t)(K * K));
-                    memset(rhs, 0, sizeof(double) * (size_t)K);
+                    memset(G, 0, sizeof(G));
+                    memset(rhs, 0, sizeof(rhs));
                     for (int32_t t = 0; t < L_cm; ++t) {
                         if (!cm_valid[t]) continue;
                         const double *row = A_cm + (size_t)t * (size_t)K;
