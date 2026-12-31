@@ -99,7 +99,7 @@ def test_architecture_layer_dependency_boundaries():
 
     # Layer 2 composition must NEVER import CLI or benchmarks
     forbidden_l2 = {"cli", "benchmarks", "scripts"}
-    for mod in ("pipeline.py", "integrations.py"):
+    for mod in ("pipeline.py", "integrations.py", "autonomous.py"):
         bad = _internal_imports(PKG_ROOT / mod) & forbidden_l2
         assert not bad, f"Layer 2 {mod} violated dependency boundary by importing {bad}"
 

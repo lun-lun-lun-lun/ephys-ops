@@ -31,6 +31,7 @@ from .artifact import (
     baseline_smarta_online,
     baseline_smarta_plus_online,
 )
+from .autonomous import AutonomousOnlineUnitManager
 from .gpu_gw import (
     detect_gw_device,
     entropic_gromov_wasserstein_gpu,
@@ -88,7 +89,7 @@ from .sorting import (
     unit_health_report,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "__version__",
@@ -139,6 +140,7 @@ __all__ = [
     "compute_charge_density_uc_cm2",
     "compute_shannon_k",
     "generate_symplectic_trial_schedule",
+    "AutonomousOnlineUnitManager",
     "ClosedLoopEphysFrontEnd",
     "HardwareBudgetReport",
     "CL1_MAX_AMP_UA",
