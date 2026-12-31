@@ -6,6 +6,10 @@ __pycache__/
 .cache/
 dist/
 build/
+csrc/build/
+csrc/build_asan/
+ephys_ops/_libs/
+ephys_ops/_demos/
 data/
 *.h5
 *.hdf5

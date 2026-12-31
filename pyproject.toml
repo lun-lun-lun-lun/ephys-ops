@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ephys-ops"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-training physics-first closed-loop front-end SDK for implantable BCIs, Neuropixels probes, and living brain-organoid biocomputers."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -38,7 +38,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+artifact = ["spikeinterface>=0.101"]
+sort = ["probeinterface>=0.2.21"]
+wetware = ["h5py>=3.10"]
 demos = ["matplotlib>=3.8", "opencv-python>=4.8", "pillow>=10.0", "h5py>=3.10"]
+validation = ["h5py>=3.10", "torch>=2.1"]
+integrations = ["spikeinterface>=0.101", "probeinterface>=0.2.21"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
@@ -51,3 +56,6 @@ Issues = "https://github.com/lun-lun-lun-lun/ephys-ops/issues"
 
 [tool.setuptools.packages.find]
 include = ["ephys_ops*"]
+
+[tool.setuptools.package-data]
+ephys_ops = ["_libs/*.dll", "_libs/*.so", "_libs/*.dylib", "_demos/*.html"]

@@ -1,13 +1,12 @@
-"""Stage 3b GPU Backend: Batched CUDA / Apple Metal (MPS) Entropic Gromov-Wasserstein Transfer.
+"""Stage 3b GPU Backend: Native CUDA + Batched PyTorch (CUDA / Apple Metal MPS) Entropic GW.
 
 Accelerates cross-organoid & chronic high-density multi-electrode array (500-4,096 ch MaxWell /
-Neuropixels cross-day) manifold alignment by running all `n_restarts` in parallel inside one
-batched `(R, m_a, m_b)` tensor with zero GPU->CPU synchronization stalls.
-
-Supports:
-  - NVIDIA CUDA GPUs (`device="cuda"` or `"auto"`) — 50-100x speedup on 512-4,096 ch arrays!
-  - Apple Silicon Metal (`device="mps"` or `"auto"`)
-  - CPU PyTorch fallback (`device="cpu"`) for local parity verification without a GPU.
+Neuropixels cross-day) manifold alignment:
+  1. If compiled `ephys_ops_cuda.{dll,so,dylib}` is present and `device in ("auto", "cuda")`,
+     dispatches directly to native `csrc/ephys_gw_cuda.cu` (zero PyTorch dependency).
+  2. Otherwise runs batched PyTorch across all `n_restarts` in parallel on `cuda` -> `mps` -> `cpu`
+     (using `float32` on GPU/MPS and `float64` on CPU for exact parity with NumPy).
+  3. If PyTorch is not installed, falls back cleanly to pure-NumPy `entropic_gromov_wasserstein`.
 """
 
 from __future__ import annotations
@@ -15,6 +14,8 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 import numpy as np
+
+from ._native import has_native_cuda, native_gw_solve_cuda_f32
 
 try:
     import torch
@@ -24,19 +25,19 @@ except ImportError:  # pragma: no cover
 
 def detect_gw_device(preferred: str = "auto") -> str:
     """Select best accelerator for Stage 3b GW transfer: `cuda` -> `mps` -> `cpu`."""
-    if torch is None:
-        return "cpu"
     pref = preferred.lower().strip()
-    if pref == "cuda":
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    if pref in ("mps", "metal"):
-        has_mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
-        return "mps" if has_mps else "cpu"
     if pref == "cpu":
         return "cpu"
-    if torch.cuda.is_available():
+    if pref == "cuda":
+        if has_native_cuda() or (torch is not None and torch.cuda.is_available()):
+            return "cuda"
+        return "cpu"
+    if pref in ("mps", "metal"):
+        has_mps = bool(torch is not None and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+        return "mps" if has_mps else "cpu"
+    if has_native_cuda() or (torch is not None and torch.cuda.is_available()):
         return "cuda"
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+    if torch is not None and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps"
     return "cpu"
 
@@ -72,9 +73,26 @@ def entropic_gromov_wasserstein_gpu(
     anchor_cost: Optional[np.ndarray] = None,
     anchor_weight: float = 0.0,
     device: str = "auto",
-    n_sinkhorn: int = 60,
+    n_sinkhorn: int = 120,
+    use_native_cuda: bool = True,
 ) -> Tuple[np.ndarray, float]:
     """Solve Fused Entropic Gromov-Wasserstein (FGW) in parallel across restarts on CUDA / MPS / CPU."""
+    pref = device.lower().strip()
+    if use_native_cuda and pref in ("auto", "cuda") and has_native_cuda():
+        c_res = native_gw_solve_cuda_f32(
+            D_a,
+            D_b,
+            eps=eps,
+            n_outer=n_outer,
+            n_sinkhorn=n_sinkhorn,
+            n_restarts=n_restarts,
+            seed=seed,
+            anchor_cost=anchor_cost,
+            anchor_weight=anchor_weight,
+        )
+        if c_res is not None:
+            return c_res
+
     if torch is None:
         from .organoid import entropic_gromov_wasserstein
 
@@ -84,32 +102,34 @@ def entropic_gromov_wasserstein_gpu(
         )
 
     dev_str = detect_gw_device(device)
+    if dev_str == "cuda" and not torch.cuda.is_available():
+        dev_str = "cpu"
     dev = torch.device(dev_str)
-    # Use float32 on GPU (CUDA TensorCores + Apple Metal MPS native); float64 optional on CPU
-    dtype = torch.float32 if dev_str in ("cuda", "mps") else torch.float32
+    # float32 on GPU/MPS (TensorCores / Metal native); exact float64 on CPU for NumPy parity!
+    dtype = torch.float32 if dev_str in ("cuda", "mps") else torch.float64
+    np_dtype = np.float32 if dtype == torch.float32 else np.float64
 
     m_a, m_b = int(D_a.shape[0]), int(D_b.shape[0])
     R = max(1, int(n_restarts))
 
-    Da_t = torch.tensor(np.ascontiguousarray(D_a, dtype=np.float32), device=dev, dtype=dtype)
-    Db_t = torch.tensor(np.ascontiguousarray(D_b, dtype=np.float32), device=dev, dtype=dtype)
+    Da_t = torch.tensor(np.ascontiguousarray(D_a, dtype=np_dtype), device=dev, dtype=dtype)
+    Db_t = torch.tensor(np.ascontiguousarray(D_b, dtype=np_dtype), device=dev, dtype=dtype)
     p = torch.full((m_a,), 1.0 / float(m_a), device=dev, dtype=dtype)
     q = torch.full((m_b,), 1.0 / float(m_b), device=dev, dtype=dtype)
     log_p = torch.log(p)
     log_q = torch.log(q)
 
-    const_c = ((Da_t * Da_t) @ p).unsqueeze(1) + ((Db_t * Db_t) @ q).unsqueeze(0)  # (m_a, m_b)
-    const_c_b = const_c.unsqueeze(0)  # (1, m_a, m_b)
+    const_c = ((Da_t * Da_t) @ p).unsqueeze(1) + ((Db_t * Db_t) @ q).unsqueeze(0)
+    const_c_b = const_c.unsqueeze(0)
 
     has_anc = anchor_cost is not None and anchor_weight > 0.0
     anc_b: Optional[torch.Tensor] = None
     if has_anc:
-        anc_t = torch.tensor(np.ascontiguousarray(anchor_cost, dtype=np.float32), device=dev, dtype=dtype)
+        anc_t = torch.tensor(np.ascontiguousarray(anchor_cost, dtype=np_dtype), device=dev, dtype=dtype)
         anc_b = anc_t.unsqueeze(0)
 
-    # Initialize all R restarts in one batched tensor (deterministic NumPy RNG for exact reproducibility)
     rng = np.random.default_rng(seed)
-    init_costs = rng.uniform(0.0, 1.0, size=(R, m_a, m_b)).astype(np.float32)
+    init_costs = rng.uniform(0.0, 1.0, size=(R, m_a, m_b)).astype(np_dtype)
     init_c_t = torch.tensor(init_costs, device=dev, dtype=dtype)
     if has_anc and anc_b is not None:
         init_c_t = 0.25 * init_c_t + anc_b
@@ -124,14 +144,13 @@ def entropic_gromov_wasserstein_gpu(
 
     Db_T = Db_t.T
     for _ in range(n_outer):
-        # Batched GEMM across all R restarts simultaneously: (m_a, m_a) @ (R, m_a, m_b) @ (m_b, m_b)
-        M = const_c_b - 2.0 * torch.matmul(torch.matmul(Da_t, T), Db_T)
+        # Exact Fréchet gradient of GW(T) + anchor_weight * <A, T> (matches NumPy & CUDA)
+        M = 2.0 * (const_c_b - 2.0 * torch.matmul(torch.matmul(Da_t, T), Db_T))
         if has_anc and anc_b is not None:
             M = M + float(anchor_weight) * anc_b
         T_new = _sinkhorn_log_batched(M, log_p, log_q, eps=eps, n_iters=n_sinkhorn)
         T = 0.65 * T_new + 0.35 * T
 
-    # Evaluate final FGW objective across all R restarts and select global minimum
     L_final = const_c_b - 2.0 * torch.matmul(torch.matmul(Da_t, T), Db_T)
     losses = torch.sum(L_final * T, dim=(1, 2))
     if has_anc and anc_b is not None:
@@ -160,11 +179,17 @@ def sinkhorn_ot_gpu(
         T = _sinkhorn_log(cost, p, q, eps=eps, n_iters=n_iters)
         return T, float(np.sum(cost * T))
 
-    dev = torch.device(detect_gw_device(device))
+    dev_str = detect_gw_device(device)
+    if dev_str == "cuda" and not torch.cuda.is_available():
+        dev_str = "cpu"
+    dev = torch.device(dev_str)
+    dtype = torch.float32 if dev_str in ("cuda", "mps") else torch.float64
+    np_dtype = np.float32 if dtype == torch.float32 else np.float64
+
     m_a, m_b = int(cost.shape[0]), int(cost.shape[1])
-    c_t = torch.tensor(np.ascontiguousarray(cost, dtype=np.float32), device=dev, dtype=torch.float32).unsqueeze(0)
-    log_p = torch.full((m_a,), -float(np.log(m_a)), device=dev, dtype=torch.float32)
-    log_q = torch.full((m_b,), -float(np.log(m_b)), device=dev, dtype=torch.float32)
+    c_t = torch.tensor(np.ascontiguousarray(cost, dtype=np_dtype), device=dev, dtype=dtype).unsqueeze(0)
+    log_p = torch.full((m_a,), -float(np.log(m_a)), device=dev, dtype=dtype)
+    log_q = torch.full((m_b,), -float(np.log(m_b)), device=dev, dtype=dtype)
     T_t = _sinkhorn_log_batched(c_t, log_p, log_q, eps=eps, n_iters=n_iters)[0]
     loss = float(torch.sum(c_t[0] * T_t).item())
     return T_t.cpu().numpy().astype(np.float64), loss

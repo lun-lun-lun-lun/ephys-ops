@@ -1,0 +1,26 @@
+# Exclude large build artifacts, binary media, caches, and datasets from AI context scans
+csrc/build/
+csrc/build_asan/
+build/
+dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.venv/
+.cache/
+demos/*.mp4
+demos/*.gif
+demos/*.png
+demos/*.html
+data/
+*.nwb
+*.bin
+*.mat
+*.h5
+*.hdf5
+*.dll
+*.so
+*.dylib
+*.lib
+*.obj
+*.exp

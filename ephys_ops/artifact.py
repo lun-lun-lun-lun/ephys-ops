@@ -1,221 +1,117 @@
-"""Solution 1: Sub-Millisecond Closed-Loop Stimulation Artifact Erasure.
+"""Stage 1 Core Operators: Physics-First Closed-Loop Stimulation Artifact Erasure.
 
-Physics & Operator Principle (Bernstein Completely-Monotone Warburg/CPE Cone):
--------------------------------------------------------------------------------
-Following a biphasic electrical stimulation pulse on a neural implant or MEA,
-the electrode-electrolyte interface relaxes according to passive Randles +
-Constant Phase Element (CPE) + Warburg diffusion physics (t^{-alpha}, alpha in
-[0.4, 0.9], plus nonlinear Butler-Volmer double-layer discharge).
+Separates nonlinear, pulse-varying Randles / Constant-Phase-Element (CPE) / Warburg
+electrochemical relaxation tails from localized biphasic action potentials on a single pulse
+with zero training and zero multi-trial buffer:
+  - `JointWarburgSparseEraser`: Signed biphasic Warburg exponential manifold + Huber-IRLS +
+    fs-scaled 2nd-difference curvature spike masking (preserves time-locked evoked spikes;
+    auto-dispatches to compiled C11/OpenMP).
+  - `BiphasicWarburgEraser`: Signed biphasic Warburg Huber-IRLS without outer curvature peeling.
+  - `WarburgBernsteinEraser`: Completely-monotone non-negative NNLS cone projector.
 
-By Bernstein's Theorem, every passive completely-monotone relaxation kernel is
-a non-negative integral of decaying exponentials:
-    a(t) = s * sum_{k=1}^K c_k * exp(-lambda_k * t),   c_k >= 0,  s in {-1, +1}.
+Latency & Memory Contract:
+  - Algorithmic latency is one post-pulse window fill (`window_samples / fs_hz`, e.g., 2.6 ms
+    for 78 samples @ 30 kHz) plus compute time.
+  - Persistent per-channel state is 492 B; actual C11 default stack buffer is 20.5 KB
+    (`EPHYS_STACK_MAX_L=512`, `double`), configurable at compile time via `-DEPHYS_STACK_MAX_L`.
 
-Crucially, biological action potentials are fast (<1.5 ms), biphasic
-(zero-mean, sign-changing), and sparse in time. They are structurally unable to
-fit inside the non-negative completely-monotone cone! Projecting the post-pulse
-waveform onto this 0-parameter precomputed exponential cone using Huber-IRLS
-Non-Negative Least Squares (NNLS) cleanly separates:
-  1. The nonlinear, pulse-varying Warburg/CPE electrochemical artifact tail
-     (even on a single pulse with no multi-trial template!), AND
-  2. Monosynaptic evoked spikes arriving as early as 0.5-3.0 ms post-pulse,
-     with zero filter ringing and <100 us compute latency (<2 KB RAM).
+Synthetic simulators, baselines, and evaluators live in `ephys_ops.benchmarks.artifact_sim`
+and are re-exported here for backward compatibility.
 """
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import nnls
-from scipy.signal import butter, lfilter, sosfilt
+
+# Backward-compatible re-exports from benchmarks layer
+from .benchmarks.artifact_sim import (
+    StimArtifactConfig,
+    baseline_ema_template_online,
+    baseline_eraasr_full_3stage,
+    baseline_eraasr_pca,
+    baseline_eraasr_upsampled_3stage,
+    baseline_highpass_butter,
+    baseline_median_template,
+    baseline_salpa,
+    baseline_smarta_online,
+    baseline_smarta_plus_online,
+    detect_spikes_mad,
+    evaluate_artifact_removal,
+    generate_pink_noise,
+    make_biphasic_spike,
+    run_stim_artifact_benchmark,
+    simulate_closed_loop_stim_dataset,
+)
 
 
-@dataclass
-class StimArtifactConfig:
-    fs_hz: float = 30_000.0
-    window_ms: float = 15.0
-    n_channels: int = 16
-    n_pulses: int = 40
-    rail_uv: float = 3000.0
-    noise_uv: float = 12.0
-    early_window_ms: Tuple[float, float] = (0.5, 3.0)
-    seed: int = 42
+def _detect_desaturation_idx(
+    trace: np.ndarray,
+    rail_uv: Optional[float] = 3000.0,
+    margin: int = 2,
+) -> int:
+    """Detect first unsaturated sample index + recovery margin for a single trace.
 
-
-def make_biphasic_spike(fs_hz: float, amp_uv: float = 130.0, width_ms: float = 0.85) -> np.ndarray:
-    """Realistic extracellular biphasic action potential (strictly zero-mean)."""
-    n_samp = max(15, int(round(width_ms * 2.2 * fs_hz / 1000.0)))
-    t = np.linspace(0.0, 2.2 * width_ms, n_samp)
-    # Sharp Na+ inward trough followed by K+ repolarization overshoot
-    t1 = 0.38 * width_ms
-    t2 = 0.95 * width_ms
-    s1 = 0.14 * width_ms
-    s2 = 0.28 * width_ms
-    wave = -np.exp(-0.5 * ((t - t1) / s1) ** 2) + 0.48 * np.exp(-0.5 * ((t - t2) / s2) ** 2)
-    wave -= np.mean(wave)
-    wave *= amp_uv / max(1e-8, float(np.max(np.abs(wave))))
-    return wave
-
-
-def generate_pink_noise(rng: np.random.Generator, n_samples: int, rms_uv: float) -> np.ndarray:
-    """1/f biological background + thermal white electrode noise."""
-    w = rng.standard_normal(n_samples)
-    freqs = np.fft.rfftfreq(n_samples)
-    scale = 1.0 / np.maximum(freqs, 1.0 / n_samples) ** 0.35
-    scale[0] = 0.0
-    pink = np.fft.irfft(np.fft.rfft(w) * scale, n=n_samples)
-    pink = pink / max(1e-8, float(np.std(pink)))
-    mix = 0.6 * pink + 0.8 * rng.standard_normal(n_samples)
-    return mix * (rms_uv / max(1e-8, float(np.std(mix))))
-
-
-def simulate_closed_loop_stim_dataset(
-    cfg: StimArtifactConfig,
-) -> Dict[str, object]:
-    """Generate realistic multi-channel nonlinear Randles+CPE+Warburg+Butler-Volmer stim data.
-
-    Includes:
-      - Amplifier rail saturation for the first 0.25-0.45 ms post-pulse
-      - Fractional CPE / Warburg power-law decay (alpha in [0.45, 0.85])
-      - Nonlinear Butler-Volmer voltage compression & pulse-to-pulse residual charge drift
-      - Monosynaptic evoked spikes in the ultra-hard [0.55 ms, 3.0 ms] window
-        plus spontaneous/polysynaptic spikes in [3.0 ms, 13.5 ms]
+    Handles both leading-edge saturation and delayed/biphasic rail plateaus (where the
+    signal briefly crosses zero during the interphase gap before hitting the opposite rail).
+    When `rail_uv` is provided, treats `|x| >= 0.96 * rail_uv` as saturated.
+    When `rail_uv is None`, uses zero-parameter flat-top plateau detection to infer the
+    hardware ADC rail automatically (safe across MaxWell +/-1650 uV, NP +/-625-1250 uV,
+    and Intan +/-6390 uV without hardcoding amplifier gain).
     """
-    rng = np.random.default_rng(cfg.seed)
-    n_t = int(round(cfg.window_ms * cfg.fs_hz / 1000.0))
-    t_ms = np.arange(n_t, dtype=np.float64) * (1000.0 / cfg.fs_hz)
+    n_t = len(trace)
+    if n_t == 0:
+        return 0
+    arr = np.asarray(trace, dtype=np.float64)
+    finite = np.isfinite(arr)
+    if not np.any(finite):
+        return max(0, n_t - 1)
+    first_fin = int(np.flatnonzero(finite)[0])
 
-    raw_signals = np.zeros((cfg.n_pulses, cfg.n_channels, n_t), dtype=np.float64)
-    true_artifacts = np.zeros_like(raw_signals)
-    true_spikes_wave = np.zeros_like(raw_signals)
-    spike_events: List[Tuple[int, int, int, float]] = []  # (pulse, ch, peak_idx, amp)
-    sat_end_indices = np.zeros((cfg.n_pulses, cfg.n_channels), dtype=np.int32)
+    if rail_uv is None:
+        abs_fin = np.abs(arr[finite])
+        peak_abs = float(np.max(abs_fin))
+        robust_sigma = 1.4826 * float(np.median(abs_fin))
+        # Require a realistic amplifier-rail amplitude floor so normal int16-quantized spikes
+        # (e.g. -250 to -450 uV on Neuropixels) with 2 repeated trough samples never false-trigger.
+        min_rail_uv = max(500.0, 20.0 * robust_sigma)
+        if peak_abs < min_rail_uv:
+            return min(max(0, n_t - 1), first_fin + (int(margin) if first_fin > 0 else 0))
+        near_peak = finite & (np.abs(arr) >= 0.96 * peak_abs)
+        # Detect flat-topped clipped plateau (consecutive same-polarity samples stuck at the rail).
+        # Require >= 3 flat samples (or >= 2 on high-voltage >= 1200 uV rails).
+        min_run = 2 if peak_abs >= 1200.0 else 3
+        tol = max(1e-3, 1e-4 * peak_abs)
+        sat_rail = np.zeros(n_t, dtype=bool)
+        run_start = -1
+        for i in range(n_t):
+            if near_peak[i]:
+                if run_start < 0:
+                    run_start = i
+                elif abs(float(arr[i]) - float(arr[i - 1])) > tol or (float(arr[i]) * float(arr[i - 1]) < 0.0):
+                    if i - run_start >= min_run:
+                        sat_rail[run_start:i] = True
+                    run_start = i
+            else:
+                if run_start >= 0:
+                    if i - run_start >= min_run:
+                        sat_rail[run_start:i] = True
+                    run_start = -1
+        if run_start >= 0 and (n_t - run_start) >= min_run:
+            sat_rail[run_start:n_t] = True
+    else:
+        sat_rail = finite & (np.abs(arr) >= 0.96 * float(rail_uv))
 
-    # Channel-specific base electrochemical heterogeneity (different electrode impedances)
-    ch_alpha = rng.uniform(0.48, 0.82, size=cfg.n_channels)
-    ch_gain = rng.uniform(0.7, 1.4, size=cfg.n_channels)
-    ch_tau_rc = rng.uniform(0.55, 2.6, size=cfg.n_channels)
-    ch_sign = rng.choice([-1.0, 1.0], size=cfg.n_channels)
-
-    # Pre-generate a realistic library of neural spike shapes per channel
-    ch_templates = [
-        make_biphasic_spike(cfg.fs_hz, amp_uv=1.0, width_ms=float(rng.uniform(0.75, 1.05)))
-        for _ in range(cfg.n_channels)
-    ]
-
-    for p in range(cfg.n_pulses):
-        # Pulse-to-pulse residual charge & electrochemical drift (breaks static template subtraction!)
-        pulse_charge_drift = 1.0 + 0.30 * np.sin(2.0 * np.pi * p / max(1, cfg.n_pulses)) + rng.normal(0.0, 0.14)
-        pulse_tau_jitter = rng.uniform(0.78, 1.28)
-        pulse_alpha_jitter = rng.normal(0.0, 0.04)
-
-        for c in range(cfg.n_channels):
-            alpha = float(np.clip(ch_alpha[c] + pulse_alpha_jitter, 0.42, 0.90))
-            t0_ms = float(rng.uniform(0.12, 0.28))
-            tau1 = float(ch_tau_rc[c] * pulse_tau_jitter)
-            tau2 = float(rng.uniform(5.0, 18.0))
-            amp_cpe = float(ch_gain[c] * pulse_charge_drift * rng.uniform(1100.0, 2100.0))
-            amp_rc = float(ch_gain[c] * pulse_charge_drift * rng.uniform(900.0, 1900.0))
-            amp_slow = float(ch_gain[c] * pulse_charge_drift * rng.uniform(120.0, 350.0))
-
-            # Passive Warburg/CPE fractional power law + multi-exponential Randles double-layer
-            lin_decay = (
-                amp_cpe * (t0_ms / (t_ms + t0_ms)) ** alpha
-                + amp_rc * np.exp(-t_ms / tau1)
-                + amp_slow * np.exp(-t_ms / tau2)
-            )
-            # Nonlinear Butler-Volmer overpotential compression at high voltage (still strictly monotone!)
-            v_bv = 3800.0 * np.tanh(lin_decay / 3800.0)
-            # Add intense initial stimulation pulse transient for first 0.25-0.42 ms
-            sat_ms = float(rng.uniform(0.24, 0.42))
-            pulse_spike = 6500.0 * np.exp(-np.maximum(0.0, t_ms - 0.10) / 0.08) * (t_ms < sat_ms + 0.12)
-            artifact = ch_sign[c] * (v_bv + pulse_spike)
-
-            # Embed biological spikes: 1 monosynaptic early spike (0.6-2.8 ms) with p=0.65
-            # plus 1-2 later spikes (3.2-13.5 ms)
-            sig_spikes = np.zeros(n_t, dtype=np.float64)
-            placed_ms: List[float] = []
-            if rng.random() < 0.65:
-                early_t = float(rng.uniform(0.65, 2.75))
-                placed_ms.append(early_t)
-            n_late = int(rng.integers(1, 3))
-            for _ in range(n_late):
-                cand = float(rng.uniform(3.2, cfg.window_ms - 1.8))
-                if all(abs(cand - prev) > 1.8 for prev in placed_ms):
-                    placed_ms.append(cand)
-
-            tmpl = ch_templates[c]
-            trough_offset = int(np.argmin(tmpl))
-            for sp_ms in placed_ms:
-                start_idx = int(round(sp_ms * cfg.fs_hz / 1000.0)) - trough_offset
-                if start_idx < 0 or start_idx + len(tmpl) >= n_t:
-                    continue
-                amp = float(rng.uniform(95.0, 195.0))
-                sig_spikes[start_idx : start_idx + len(tmpl)] += amp * tmpl
-                spike_events.append((p, c, start_idx + trough_offset, amp))
-
-            noise = generate_pink_noise(rng, n_t, cfg.noise_uv)
-            combined = np.clip(artifact + sig_spikes + noise, -cfg.rail_uv, cfg.rail_uv)
-
-            # Determine exact desaturation sample
-            unsat = np.where(np.abs(combined) < 0.96 * cfg.rail_uv)[0]
-            s_idx = int(unsat[0]) if len(unsat) > 0 else n_t - 1
-            # Add small safety margin (2 samples = 67 us) for amplifier recovery slew
-            sat_end_indices[p, c] = min(n_t - 1, s_idx + 2)
-
-            raw_signals[p, c] = combined
-            true_artifacts[p, c] = np.clip(artifact, -cfg.rail_uv, cfg.rail_uv)
-            true_spikes_wave[p, c] = sig_spikes
-
-    return {
-        "t_ms": t_ms,
-        "raw": raw_signals,
-        "true_artifact": true_artifacts,
-        "true_spikes": true_spikes_wave,
-        "spike_events": spike_events,
-        "sat_end": sat_end_indices,
-    }
-
-
-# =============================================================================
-# Solution 1: 0-Bulk Warburg-Bernstein Completely-Monotone Cone Eraser
-# =============================================================================
-
-def _fast_gram_nnls(G: np.ndarray, rhs: np.ndarray, n_iters: int = 45) -> np.ndarray:
-    """Fast pure-NumPy FISTA Non-Negative Least Squares on tiny KxK Gram matrix (~15 us!).
-
-    Minimizes 0.5 * c^T G c - rhs^T c  subject to  c >= 0,
-    with exact Lipschitz step size L = ||G||_F (guaranteed convergence, 0 SciPy overhead!).
-    """
-    K = len(rhs)
-    # Exact upper bound on largest eigenvalue of symmetric PSD Gram matrix (Frobenius/trace fast bound)
-    L_lip = max(1e-8, float(np.max(np.sum(np.abs(G), axis=1))))
-    inv_L = 1.0 / L_lip
-    c = np.zeros(K, dtype=np.float64)
-    y = c.copy()
-    t = 1.0
-    for _ in range(n_iters):
-        grad = G @ y - rhs
-        c_new = np.maximum(0.0, y - inv_L * grad)
-        t_new = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t * t))
-        y = c_new + ((t - 1.0) / t_new) * (c_new - c)
-        c = c_new
-        t = t_new
-    return c
+    if np.any(sat_rail):
+        last_sat = int(np.flatnonzero(sat_rail)[-1])
+        return min(max(0, n_t - 1), max(first_fin, last_sat + 1) + int(margin))
+    return min(max(0, n_t - 1), first_fin + (int(margin) if first_fin > 0 else 0))
 
 
 class WarburgBernsteinEraser:
-    """0-Parameter Completely-Monotone Warburg/CPE Cone Projector with Huber-IRLS.
-
-    Uses a fixed log-spaced dictionary of K causal decaying exponentials
-    (Bernstein quadrature for all passive Randles/Warburg/CPE relaxation kernels
-    plus a constant DC offset), fitted strictly on the non-negative cone `c >= 0`
-    via Huber-weighted NNLS so biphasic action potentials are mathematically
-    protected from being absorbed into the artifact estimate.
-    """
+    """0-Parameter Completely-Monotone Warburg/CPE Cone Projector with Huber-IRLS."""
 
     def __init__(
         self,
@@ -238,19 +134,14 @@ class WarburgBernsteinEraser:
         self._basis_cache: Dict[int, np.ndarray] = {}
 
     def memory_bytes(self) -> int:
-        """Total SRAM footprint on an implant MCU (mode decay factors + workspace)."""
-        # K float32 decay factors + KxK normal matrix + K weights
         return int((self.n_modes + (self.n_modes + 1) ** 2 + 2 * self.n_modes) * 4)
 
     def _get_basis(self, length: int) -> np.ndarray:
         if length not in self._basis_cache:
             t_ms = np.arange(length, dtype=np.float64) * (1000.0 / self.fs_hz)
-            # K causal decaying exponential modes (strictly >= 0, completely monotone!)
-            # plus a signed DC baseline pair (+1, -1) to absorb slow 1/f offset without breaking monotonicity!
             Phi_exp = np.exp(-t_ms[:, None] / self.taus_ms[None, :])
             ones = np.ones((length, 1), dtype=np.float64)
-            Phi = np.hstack([Phi_exp, ones, -ones])
-            self._basis_cache[length] = Phi
+            self._basis_cache[length] = np.hstack([Phi_exp, ones, -ones])
         return self._basis_cache[length]
 
     def erase_single_trace(
@@ -259,37 +150,34 @@ class WarburgBernsteinEraser:
         rail_uv: float = 3000.0,
         sat_idx: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Causally erase electrochemical artifact from one post-pulse trace.
-
-        Uses exact Cholesky normal-equation reduction (450x14 -> 14x14!) for ~20x
-        faster NNLS while solving the exact same convex Huber-IRLS optimum.
-        Returns `(cleaned_trace, estimated_artifact)`.
-        """
         n_t = len(trace)
         if sat_idx is None:
-            unsat = np.where(np.abs(trace) < 0.96 * rail_uv)[0]
-            sat_idx = int(unsat[0]) + 2 if len(unsat) > 0 else n_t - 1
-        sat_idx = min(max(0, sat_idx), n_t - 1)
+            sat_idx = _detect_desaturation_idx(trace, rail_uv=rail_uv, margin=2)
+        sat_idx = min(max(0, int(sat_idx)), n_t - 1)
 
-        seg = trace[sat_idx:]
-        L = len(seg)
+        seg_raw = np.asarray(trace[sat_idx:], dtype=np.float64)
+        L = len(seg_raw)
         if L < self.n_modes + 4:
-            return np.zeros_like(trace), trace.copy()
+            return np.zeros(n_t, dtype=np.float64), np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
 
-        # Detect residual electrochemical charge polarity from robust early vs late delta
-        early_val = float(np.median(seg[: min(12, L)]))
-        late_val = float(np.median(seg[int(0.6 * L) :]))
+        fin = np.isfinite(seg_raw)
+        if int(np.sum(fin)) < self.n_modes + 4:
+            return np.zeros(n_t, dtype=np.float64), np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
+        seg = np.where(fin, seg_raw, 0.0)
+
+        early_fin = seg[: min(12, L)][fin[: min(12, L)]]
+        late_fin = seg[int(0.6 * L) :][fin[int(0.6 * L) :]]
+        early_val = float(np.median(early_fin)) if len(early_fin) > 0 else 0.0
+        late_val = float(np.median(late_fin)) if len(late_fin) > 0 else 0.0
         sign = 1.0 if (early_val - late_val) >= 0.0 else -1.0
         y = sign * seg
         Phi = self._get_basis(L)
         K_tot = Phi.shape[1]
 
-        # Exact Lawson-Hanson Active-Set NNLS on the 14x14 Cholesky-reduced Gram matrix!
-        # (Handles kappa(G) ~ 1e8 exponential conditioning exactly in <=14 active-set steps!)
         reg_diag = np.full(K_tot, self.ridge_eps, dtype=np.float64)
         reg_diag[-2:] = 1e-3
 
-        w = np.ones(L, dtype=np.float64)
+        w = fin.astype(np.float64)
         c = np.zeros(K_tot, dtype=np.float64)
         n_iters = self.n_irls_iters if self.use_huber else 1
 
@@ -302,35 +190,25 @@ class WarburgBernsteinEraser:
             z = np.linalg.solve(L_chol, rhs)
             c, _ = nnls(L_chol.T, z)
 
-            res = y - Phi @ c
+            res = np.where(fin, y - Phi @ c, 0.0)
             if not self.use_huber or it == n_iters - 1:
                 break
-            mad = float(np.median(np.abs(res))) * 1.4826
+            mad = float(np.median(np.abs(res[fin]))) * 1.4826
             delta = max(self.huber_delta_uv, 2.2 * mad)
             abs_r = np.abs(res)
-            w = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-8))
-            w[: min(6, L)] = np.maximum(w[: min(6, L)], 0.5)
+            w = np.where(fin, np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-8)), 0.0)
+            w[: min(6, L)] = np.where(fin[: min(6, L)], np.maximum(w[: min(6, L)], 0.5), 0.0)
 
         est_seg = sign * (Phi @ c)
-        est_art = trace.copy()
+        est_art = np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
         est_art[sat_idx:] = est_seg
-        cleaned = np.zeros_like(trace)
-        cleaned[sat_idx:] = seg - est_seg
+        cleaned = np.zeros(n_t, dtype=np.float64)
+        cleaned[sat_idx:] = np.where(fin, seg - est_seg, 0.0)
         return cleaned, est_art
 
 
 class BiphasicWarburgEraser:
-    """Online 0-Bulk-Parameter Biphasic Warburg-Bernstein Huber-IRLS Artifact Eraser (<1 KB SRAM).
-
-    Discovered from real macaque motor cortex biphasic microstimulation (ERAASR, O'Shea & Shenoy):
-    a charge-balanced biphasic pulse (`-cathodic` + `+anodic`) convolved with a positive Warburg/CPE
-    electrode measure produces a *difference* of two completely-monotone Warburg tails that crosses
-    zero once (`+347 uV -> -160 uV -> -95 uV`), which violates single-sign monotonicity.
-
-    This operator fits the exact signed Warburg exponential manifold (`tau in [0.16..10 ms]`) with
-    timescale-weighted smoothness regularization + Huber-IRLS outlier rejection, running 100% online
-    on a single channel and single pulse with zero offline trials and zero neighboring channels.
-    """
+    """Online 0-Parameter Signed Biphasic Warburg-Bernstein Huber-IRLS Artifact Eraser."""
 
     def __init__(
         self,
@@ -358,56 +236,60 @@ class BiphasicWarburgEraser:
     def _get_basis(self, length: int) -> np.ndarray:
         if length not in self._basis_cache:
             t_ms = np.arange(length, dtype=np.float64) * (1000.0 / self.fs_hz)
-            B = np.exp(-t_ms[:, None] / self.taus_ms[None, :])
-            self._basis_cache[length] = np.column_stack([B, np.ones(length, dtype=np.float64)])
+            self._basis_cache[length] = np.hstack(
+                [np.exp(-t_ms[:, None] / self.taus_ms[None, :]), np.ones((length, 1), dtype=np.float64)]
+            )
         return self._basis_cache[length]
 
     def erase_single_trace(
         self,
         trace: np.ndarray,
-        sat_idx: int = 22,
+        sat_idx: Optional[int] = 22,
+        rail_uv: Optional[float] = 3000.0,
     ) -> Tuple[np.ndarray, np.ndarray]:
         n_t = len(trace)
+        if sat_idx is None:
+            sat_idx = _detect_desaturation_idx(trace, rail_uv=rail_uv, margin=2)
         sat_idx = min(max(0, int(sat_idx)), n_t - 1)
-        y = np.asarray(trace[sat_idx:], dtype=np.float64)
-        L = len(y)
+        y_raw = np.asarray(trace[sat_idx:], dtype=np.float64)
+        L = len(y_raw)
         if L < self.n_modes + 3:
-            return np.zeros_like(trace, dtype=np.float64), np.asarray(trace, dtype=np.float64).copy()
+            return np.zeros(n_t, dtype=np.float64), np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
+        fin = np.isfinite(y_raw)
+        if int(np.sum(fin)) < self.n_modes + 3:
+            return np.zeros(n_t, dtype=np.float64), np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
+        y = np.where(fin, y_raw, 0.0)
 
         A = self._get_basis(L)
         reg_diag = np.r_[self.ridge_eps * (self.tau_min_ms / self.taus_ms) ** 0.75, 1e-6]
         R_mat = np.diag(reg_diag)
 
-        w_irls = np.ones(L, dtype=np.float64)
+        w_irls = fin.astype(np.float64)
         c = np.zeros(A.shape[1], dtype=np.float64)
         for _ in range(self.n_irls_iters):
             Aw = A * w_irls[:, None]
             c = np.linalg.solve(Aw.T @ A + R_mat, Aw.T @ y)
-            res = y - A @ c
-            mad = float(np.median(np.abs(res))) * 1.4826 + 1e-6
+            res = np.where(fin, y - A @ c, 0.0)
+            mad = float(np.median(np.abs(res[fin]))) * 1.4826 + 1e-6
             delta = max(self.huber_delta_uv, 2.2 * mad)
             abs_r = np.abs(res)
-            w_irls = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9))
+            w_irls = np.where(fin, np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9)), 0.0)
 
         est_seg = A @ c
-        est_art = np.asarray(trace, dtype=np.float64).copy()
+        est_art = np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
         est_art[sat_idx:] = est_seg
         cleaned = np.zeros(n_t, dtype=np.float64)
-        cleaned[sat_idx:] = y - est_seg
+        cleaned[sat_idx:] = np.where(fin, y - est_seg, 0.0)
         return cleaned, est_art
 
 
 class JointWarburgSparseEraser:
-    """Upgraded SOTA-Targeting Online Operator: Joint Biphasic Warburg + Sparse Spike-Mask Peeling.
+    """Single-Pulse Biphasic Warburg + Sparse Curvature Spike-Mask Peeling Artifact Eraser.
 
-    Attacks the #1 published failure mode of both offline `ERAASR` and real-time `SMARTA+` (2024-2025):
-    time-locked evoked antidromic/monosynaptic spikes and adaptive variable-current closed-loop pulses.
-    Alternates between:
-      1. Smooth Biphasic Warburg-Bernstein exponential fitting (`tau in [0.16..10 ms]`, `0` trial buffer),
-      2. Localized sparse spike hard-masking/peeling (`|res| > 3.2 * MAD` masked over `+-7` samples)
-         so even a 100% deterministic, zero-jitter evoked spike cannot bias the electrochemical tail!
-    Optionally couples across channels via a slow Warburg-constrained spatial common-mode rank-1 step
-    (`erase_array_pulse`) while preserving every single-channel localized action potential (<650 B SRAM).
+    Preserves strictly time-locked evoked spikes and adapts on a single pulse with zero
+    multi-trial buffer. Supports fixed or per-channel auto-desaturation (`sat_idx=None`),
+    sampling-rate-scaled curvature masking, and continuous baseline-preserving pulse stitching
+    (`erase_continuous_pulses`) to prevent edge discontinuities on broadband/LFP recordings.
     """
 
     def __init__(
@@ -420,8 +302,10 @@ class JointWarburgSparseEraser:
         n_outer_peel: int = 3,
         n_irls_iters: int = 4,
         ridge_eps: float = 4e-3,
-        mask_half_samples: int = 5,
+        mask_half_samples: Optional[int] = None,
         spike_mad_thresh: float = 3.5,
+        ringing_freqs_hz: Sequence[float] = (),
+        ringing_tau_ms: float = 1.0,
     ) -> None:
         self.fs_hz = float(fs_hz)
         self.n_modes = int(n_modes)
@@ -431,141 +315,288 @@ class JointWarburgSparseEraser:
         self.n_outer_peel = int(n_outer_peel)
         self.n_irls_iters = int(n_irls_iters)
         self.ridge_eps = float(ridge_eps)
-        self.mask_half_samples = int(mask_half_samples)
+        self.mask_half_samples = (
+            max(2, int(np.floor(5.0 * self.fs_hz / 30_000.0 + 0.5)))
+            if mask_half_samples is None
+            else int(mask_half_samples)
+        )
         self.spike_mad_thresh = float(spike_mad_thresh)
+        self.ringing_freqs_hz = tuple(float(f) for f in ringing_freqs_hz if float(f) > 0.0)
+        self.ringing_tau_ms = max(0.05, float(ringing_tau_ms))
+        self._curv_lag = max(2, int(np.floor(4.0 * self.fs_hz / 30_000.0 + 0.5)))
         self._basis_cache: Dict[int, np.ndarray] = {}
 
     def memory_bytes(self) -> int:
-        k = self.n_modes + 1
-        # Mode decay table + k x k normal matrix + 2k workspace + 64-byte sparse mask bitset
-        return int((self.n_modes + k * k + 2 * k) * 4 + 64)
+        """Persistent per-channel state SRAM in bytes (excludes transient IRLS window scratch)."""
+        n_basis_modes = self.n_modes + 2 * len(self.ringing_freqs_hz)
+        k = n_basis_modes + 1
+        return int((n_basis_modes + k * k + 2 * k) * 4 + 64)
+
+    def memory_breakdown_bytes(self, window_samples: int = 78, sat_idx: int = 22) -> Dict[str, int]:
+        """Transparent breakdown of persistent state, actual C11 default stack, and f32 MCU scratch.
+
+        Note: Because `cond(A^T A + R) ~ 1.3e6` on short 2.6 ms windows, embedded MCU ports
+        should accumulate the tiny `(n_basis_modes+1)^2` normal matrix in `float64`
+        (`normal_eq_f64_bytes`, 648 B for 8 modes) or use Givens QR rather than pure `float32`
+        normal equations.
+        """
+        L = max(0, int(window_samples) - int(sat_idx))
+        n_basis_modes = self.n_modes + 2 * len(self.ringing_freqs_hz)
+        persistent = self.memory_bytes()
+        scratch_f64 = 5 * L * 8 + L
+        scratch_f32_mcu = 5 * L * 4 + L
+        normal_eq_f64 = ((n_basis_modes + 1) ** 2) * 8
+        c11_default_stack_bytes = 5 * 512 * 8 + 512  # EPHYS_STACK_MAX_L=512 default in csrc/ephys_artifact.c
+        return {
+            "persistent_state_bytes": persistent,
+            "normal_eq_f64_bytes": normal_eq_f64,
+            "working_scratch_bytes_f64": scratch_f64,
+            "working_scratch_bytes_f32_mcu": scratch_f32_mcu,
+            "c11_default_stack_bytes": c11_default_stack_bytes,
+            "total_sram_bytes_f64": persistent + scratch_f64,
+            "total_sram_bytes_f32_mcu": persistent + scratch_f32_mcu,
+            "window_post_blank_samples": L,
+            "n_basis_modes": n_basis_modes,
+        }
 
     def _get_basis(self, length: int) -> np.ndarray:
         if length not in self._basis_cache:
             t_ms = np.arange(length, dtype=np.float64) * (1000.0 / self.fs_hz)
-            B = np.exp(-t_ms[:, None] / self.taus_ms[None, :])
-            self._basis_cache[length] = np.column_stack([B, np.ones(length, dtype=np.float64)])
+            cols = [np.exp(-t_ms[:, None] / self.taus_ms[None, :])]
+            if self.ringing_freqs_hz:
+                env = np.exp(-t_ms / self.ringing_tau_ms)
+                for f_hz in self.ringing_freqs_hz:
+                    ang = 2.0 * np.pi * f_hz * (t_ms * 1e-3)
+                    cols.append((env * np.cos(ang))[:, None])
+                    cols.append((env * np.sin(ang))[:, None])
+            cols.append(np.ones((length, 1), dtype=np.float64))
+            self._basis_cache[length] = np.hstack(cols)
         return self._basis_cache[length]
+
+    def _reg_diag(self) -> np.ndarray:
+        base = self.ridge_eps * (self.tau_min_ms / self.taus_ms) ** 0.75
+        if self.ringing_freqs_hz:
+            ring_reg = np.full(2 * len(self.ringing_freqs_hz), self.ridge_eps, dtype=np.float64)
+            return np.r_[base, ring_reg, 1e-6]
+        return np.r_[base, 1e-6]
+
+    def _c_params(self):
+        from ._native import CArtifactParams
+
+        return CArtifactParams(
+            fs_hz=float(self.fs_hz),
+            n_modes=int(self.n_modes),
+            tau_min_ms=float(self.tau_min_ms),
+            tau_max_ms=float(self.taus_ms[-1]),
+            huber_delta_uv=float(self.huber_delta_uv),
+            n_outer_peel=int(self.n_outer_peel),
+            n_irls_iters=int(self.n_irls_iters),
+            ridge_eps=float(self.ridge_eps),
+            mask_half_samples=int(self.mask_half_samples),
+            spike_mad_thresh=float(self.spike_mad_thresh),
+        )
 
     def erase_single_trace(
         self,
         trace: np.ndarray,
-        sat_idx: int = 22,
+        sat_idx: Optional[int] = 22,
+        use_native: bool = False,
+        rail_uv: Optional[float] = 3000.0,
     ) -> Tuple[np.ndarray, np.ndarray]:
         n_t = len(trace)
+        if sat_idx is None:
+            sat_idx = _detect_desaturation_idx(trace, rail_uv=rail_uv, margin=2)
         sat_idx = min(max(0, int(sat_idx)), n_t - 1)
-        y = np.asarray(trace[sat_idx:], dtype=np.float64)
-        L = len(y)
-        if L < self.n_modes + 4:
-            return np.zeros_like(trace, dtype=np.float64), np.asarray(trace, dtype=np.float64).copy()
+        if use_native and not self.ringing_freqs_hz:
+            from ._native import has_native_c11, native_erase_single_f32
+
+            if has_native_c11():
+                c_res = native_erase_single_f32(self._c_params(), np.asarray(trace, dtype=np.float32), sat_idx)
+                if c_res is not None:
+                    return c_res
+
+        y_raw = np.asarray(trace[sat_idx:], dtype=np.float64)
+        L = len(y_raw)
+        n_basis_modes = self.n_modes + 2 * len(self.ringing_freqs_hz)
+        if L < n_basis_modes + 4:
+            return np.zeros(n_t, dtype=np.float64), np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
+
+        fin = np.isfinite(y_raw)
+        n_fin = int(np.sum(fin))
+        if n_fin < n_basis_modes + 5:
+            return np.zeros(n_t, dtype=np.float64), np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
+        y = np.where(fin, y_raw, 0.0)
 
         A = self._get_basis(L)
-        reg_diag = np.r_[self.ridge_eps * (self.tau_min_ms / self.taus_ms) ** 0.75, 1e-6]
+        reg_diag = self._reg_diag()
         R_mat = np.diag(reg_diag)
 
-        # Keep first 3 samples anchored so fast anode tail slope stays pinned cleanly
-        spike_mask = np.ones(L, dtype=np.float64)
+        spike_mask = fin.astype(np.float64)
         c = np.zeros(A.shape[1], dtype=np.float64)
+        clag = self._curv_lag
 
         for outer in range(self.n_outer_peel):
             w_irls = spike_mask.copy()
             for _ in range(self.n_irls_iters):
                 Aw = A * w_irls[:, None]
                 c = np.linalg.solve(Aw.T @ A + R_mat, Aw.T @ y)
-                res = y - A @ c
-                # Estimate robust noise sigma strictly on currently unmasked samples
-                unm = spike_mask > 0.5
-                ref_r = res[unm] if int(np.sum(unm)) >= 12 else res
+                res = np.where(fin, y - A @ c, 0.0)
+                unm = (spike_mask > 0.5) & fin
+                ref_r = res[unm] if int(np.sum(unm)) >= 12 else res[fin]
                 mad = float(np.median(np.abs(ref_r))) * 1.4826 + 1e-6
                 delta = max(self.huber_delta_uv, 2.0 * mad)
                 abs_r = np.abs(res)
                 w_hub = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9))
-                w_irls = spike_mask * w_hub
+                w_irls = np.where(fin, spike_mask * w_hub, 0.0)
 
             if outer == self.n_outer_peel - 1:
                 break
 
-            # Update localized sparse spike mask using 2nd-difference curvature (HIGH-PASS spike detector:
-            # zero response to smooth exponential artifact slopes, sharp response ONLY to ~0.3-0.7 ms spikes!)
-            res = y - A @ c
+            res = np.where(fin, y - A @ c, 0.0)
             curv = np.zeros(L, dtype=np.float64)
-            if L > 8:
-                curv[4:-4] = np.abs(res[4:-4] - 0.5 * (res[:-8] + res[8:]))
-            mad_c = float(np.median(curv[4:-4])) * 1.4826 + 1e-6 if L > 8 else 10.0
+            mad_c = 10.0
+            if L > 2 * clag:
+                fin_curv = fin[clag:-clag] & fin[: -2 * clag] & fin[2 * clag :]
+                curv_inner = np.where(fin_curv, np.abs(res[clag:-clag] - 0.5 * (res[: -2 * clag] + res[2 * clag :])), 0.0)
+                curv[clag:-clag] = curv_inner
+                if np.any(fin_curv):
+                    mad_c = float(np.median(curv_inner[fin_curv])) * 1.4826 + 1e-6
             thr_c = max(self.huber_delta_uv * 1.8, self.spike_mad_thresh * mad_c)
-            new_mask = np.ones(L, dtype=np.float64)
-            cand = np.where(curv[4:-3] > thr_c)[0] + 4
+            new_mask = fin.astype(np.float64)
+            cand = np.where(curv[clag:-clag] > thr_c)[0] + clag if L > 2 * clag else np.empty(0, dtype=np.int64)
             if len(cand) > 0:
                 hw = self.mask_half_samples
                 for idx_c in cand:
-                    lo = max(4, int(idx_c) - hw)
+                    lo = max(clag, int(idx_c) - hw)
                     hi = min(L, int(idx_c) + hw + 1)
-                    new_mask[lo:hi] = 0.08
-            if float(np.mean(new_mask > 0.5)) >= 0.55:
+                    new_mask[lo:hi] = np.where(fin[lo:hi], 0.08, 0.0)
+            if float(np.sum(new_mask > 0.5)) >= 0.55 * float(n_fin):
                 spike_mask = new_mask
 
         est_seg = A @ c
-        est_art = np.asarray(trace, dtype=np.float64).copy()
+        est_art = np.where(np.isfinite(trace), np.asarray(trace, dtype=np.float64), 0.0)
         est_art[sat_idx:] = est_seg
         cleaned = np.zeros(n_t, dtype=np.float64)
-        cleaned[sat_idx:] = y - est_seg
+        cleaned[sat_idx:] = np.where(fin, y - est_seg, 0.0)
         return cleaned, est_art
 
     def erase_array_pulse(
         self,
         traces_ch_t: np.ndarray,
-        sat_idx: int = 22,
-        spatial_common_mode: bool = True,
+        sat_idx: Optional[int] = 22,
+        spatial_common_mode: bool = False,
         use_native: bool = True,
+        rail_uv: Optional[float] = 3000.0,
     ) -> np.ndarray:
-        """Online single-pulse multi-channel erasure (0 multi-trial buffer!).
-
-        Dispatches automatically to the compiled C11 core (`csrc/ephys_artifact.c`) if built,
-        otherwise runs a fully vectorized batched NumPy solver (30-60x faster than scalar loops
-        with exact mathematical parity against `erase_single_trace`).
-        """
+        """Online single-pulse multi-channel erasure (supports scalar or auto per-channel `sat_idx=None`)."""
         traces = np.asarray(traces_ch_t, dtype=np.float64)
         n_ch, n_t = traces.shape
+        n_basis_modes = self.n_modes + 2 * len(self.ringing_freqs_hz)
+        if sat_idx is None:
+            # Per-channel auto-desaturation: supports explicit `rail_uv` (last-saturated sample, safe
+            # for biphasic & delayed-onset pulses) or zero-param flat-top rail detection (`rail_uv=None`).
+            if rail_uv is None:
+                sat_chs = np.array(
+                    [_detect_desaturation_idx(traces[ch], rail_uv=None, margin=2) for ch in range(n_ch)],
+                    dtype=np.int32,
+                )
+            else:
+                fin_m = np.isfinite(traces)
+                has_fin = np.any(fin_m, axis=1)
+                first_fin = np.where(has_fin, np.argmax(fin_m, axis=1), max(0, n_t - 1))
+                sat_rail = fin_m & (np.abs(traces) >= 0.96 * float(rail_uv))
+                has_sat = np.any(sat_rail, axis=1)
+                last_sat = (n_t - 1) - np.argmax(sat_rail[:, ::-1], axis=1)
+                sat_when_sat = np.minimum(max(0, n_t - 1), np.maximum(first_fin, last_sat + 1) + 2)
+                sat_when_unsat = np.minimum(max(0, n_t - 1), first_fin + np.where(first_fin > 0, 2, 0))
+                sat_chs = np.where(
+                    has_fin,
+                    np.where(has_sat, sat_when_sat, sat_when_unsat),
+                    max(0, n_t - 1),
+                ).astype(np.int32)
+
+            if use_native and not self.ringing_freqs_hz:
+                from ._native import has_native_c11, native_erase_array_perch_f32
+
+                if has_native_c11():
+                    c_out = native_erase_array_perch_f32(self._c_params(), traces, sat_chs, spatial_common_mode)
+                    if c_out is not None:
+                        return c_out
+
+            out = np.zeros((n_ch, n_t), dtype=np.float64)
+            for ch in range(n_ch):
+                out[ch], _ = self.erase_single_trace(traces[ch], sat_idx=int(sat_chs[ch]), use_native=use_native)
+            min_len = n_basis_modes + 4
+            min_fin_ch = n_basis_modes + 5
+            healthy = np.zeros(n_ch, dtype=bool)
+            for ch in range(n_ch):
+                s_c = int(sat_chs[ch])
+                if (n_t - s_c) >= min_len and int(np.sum(np.isfinite(traces[ch, s_c:]))) >= min_fin_ch:
+                    healthy[ch] = True
+            if spatial_common_mode and int(np.sum(healthy)) >= 4 and n_t >= min_len:
+                s_cm_min = int(np.min(sat_chs[healthy]))
+                L_cm = n_t - s_cm_min
+                if L_cm >= min_len:
+                    cm = np.zeros(L_cm, dtype=np.float64)
+                    cm_valid = np.zeros(L_cm, dtype=bool)
+                    for t_rel in range(L_cm):
+                        ta = s_cm_min + t_rel
+                        elig = healthy & (sat_chs <= ta) & np.isfinite(traces[:, ta]) & np.isfinite(out[:, ta])
+                        if int(np.sum(elig)) >= 4:
+                            cm[t_rel] = float(np.median(out[elig, ta]))
+                            cm_valid[t_rel] = True
+                    if int(np.sum(cm_valid)) >= min_len:
+                        A_cm = self._get_basis(L_cm)
+                        reg_cm = np.diag(self._reg_diag())
+                        A_v = A_cm[cm_valid]
+                        coef_cm = np.linalg.solve(A_v.T @ A_v + reg_cm, A_v.T @ cm[cm_valid])
+                        cm_smooth = A_cm @ coef_cm
+                        for ch in np.flatnonzero(healthy):
+                            s_c = int(sat_chs[ch])
+                            rel_sl = slice(s_c - s_cm_min, L_cm)
+                            v_mask = cm_valid[rel_sl] & np.isfinite(traces[ch, s_c:]) & np.isfinite(out[ch, s_c:])
+                            if not np.any(v_mask):
+                                continue
+                            cs_sub = cm_smooth[rel_sl][v_mask]
+                            denom_c = float(np.dot(cs_sub, cs_sub)) + 1e-9
+                            if denom_c > 1.0:
+                                alpha = float(np.clip(np.dot(out[ch, s_c:][v_mask], cs_sub) / denom_c, -2.5, 2.5))
+                                seg_ch = out[ch, s_c:]
+                                seg_ch[v_mask] -= alpha * cs_sub
+            return out
+
         sat_idx = min(max(0, int(sat_idx)), n_t - 1)
         L = n_t - sat_idx
-        if L < self.n_modes + 4:
+        if L < n_basis_modes + 4:
             return np.zeros((n_ch, n_t), dtype=np.float64)
 
-        if use_native:
-            from ._native import CArtifactParams, has_native_c11, native_erase_array_f32
+        if use_native and not self.ringing_freqs_hz:
+            from ._native import has_native_c11, native_erase_array_f32
 
             if has_native_c11():
-                c_params = CArtifactParams(
-                    fs_hz=float(self.fs_hz),
-                    n_modes=int(self.n_modes),
-                    tau_min_ms=float(self.tau_min_ms),
-                    tau_max_ms=float(self.taus_ms[-1]),
-                    huber_delta_uv=float(self.huber_delta_uv),
-                    n_outer_peel=int(self.n_outer_peel),
-                    n_irls_iters=int(self.n_irls_iters),
-                    ridge_eps=float(self.ridge_eps),
-                    mask_half_samples=int(self.mask_half_samples),
-                    spike_mad_thresh=float(self.spike_mad_thresh),
-                )
-                c_out = native_erase_array_f32(c_params, traces, sat_idx, spatial_common_mode)
+                c_out = native_erase_array_f32(self._c_params(), traces, sat_idx, spatial_common_mode)
                 if c_out is not None:
                     return c_out
 
-        # Vectorized batched NumPy Joint Warburg + Sparse Curvature Peeling across all channels!
-        Y = traces[:, sat_idx:]  # (C, L)
-        A = self._get_basis(L)   # (L, K)
+        Y_raw = traces[:, sat_idx:]
+        fin = np.isfinite(Y_raw)
+        n_fin_ch = np.sum(fin, axis=1)
+        valid_ch = n_fin_ch >= (n_basis_modes + 5)
+        Y = np.where(fin, Y_raw, 0.0)
+        A = self._get_basis(L)
         K = A.shape[1]
-        reg_diag = np.r_[self.ridge_eps * (self.tau_min_ms / self.taus_ms) ** 0.75, 1e-6]
-        R_mat = np.diag(reg_diag)[None, :, :]  # (1, K, K)
-        # Precompute flattened outer-product table (L, K*K) so G = (w @ AA_flat) is ONE BLAS GEMM!
+        reg_diag = self._reg_diag()
+        R_mat = np.diag(reg_diag)[None, :, :]
         AA_flat = (A[:, :, None] * A[:, None, :]).reshape(L, K * K)
 
-        spike_mask = np.ones((n_ch, L), dtype=np.float64)
+        spike_mask = fin.astype(np.float64)
         coef = np.zeros((n_ch, K), dtype=np.float64)
+        any_nonfin = not bool(np.all(fin))
+        clag = self._curv_lag
 
         for outer in range(self.n_outer_peel):
             w_irls = spike_mask.copy()
-            unm = spike_mask > 0.5
+            unm = (spike_mask > 0.5) & fin
             row_has_mask = np.any(~unm, axis=1)
             any_masked = bool(np.any(row_has_mask))
             unm_ok = np.sum(unm, axis=1) >= 12
@@ -574,427 +605,337 @@ class JointWarburgSparseEraser:
                 G = (w_irls @ AA_flat).reshape(n_ch, K, K) + R_mat
                 rhs = (w_irls * Y) @ A
                 coef = np.linalg.solve(G, rhs[:, :, None])[..., 0]
-                res = Y - coef @ A.T
+                res = np.where(fin, Y - coef @ A.T, 0.0)
                 abs_r = np.abs(res)
                 mad = np.median(abs_r, axis=1)
-                if any_masked:
-                    # Only compute exact unmasked median on the sparse subset of channels with detected spikes!
-                    for ch_m in np.flatnonzero(row_has_mask & unm_ok):
-                        mad[ch_m] = float(np.median(abs_r[ch_m, unm[ch_m]]))
+                if any_masked or any_nonfin:
+                    for ch_m in np.flatnonzero(row_has_mask | ~valid_ch):
+                        if not valid_ch[ch_m]:
+                            mad[ch_m] = 0.0
+                        elif unm_ok[ch_m]:
+                            mad[ch_m] = float(np.median(abs_r[ch_m, unm[ch_m]]))
+                        else:
+                            mad[ch_m] = float(np.median(abs_r[ch_m, fin[ch_m]]))
                 mad = mad * 1.4826 + 1e-6
                 delta = np.maximum(self.huber_delta_uv, 2.0 * mad)[:, None]
                 w_hub = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9))
-                w_irls = spike_mask * w_hub
+                w_irls = np.where(fin, spike_mask * w_hub, 0.0)
 
             if outer == self.n_outer_peel - 1:
                 break
 
-            res = Y - coef @ A.T
-            if L > 8:
-                curv_inner = np.abs(res[:, 4:-4] - 0.5 * (res[:, :-8] + res[:, 8:]))
-                mad_c = np.median(curv_inner, axis=1) * 1.4826 + 1e-6
+            res = np.where(fin, Y - coef @ A.T, 0.0)
+            if L > 2 * clag:
+                fin_curv = fin[:, clag:-clag] & fin[:, : -2 * clag] & fin[:, 2 * clag :]
+                curv_inner = np.where(
+                    fin_curv,
+                    np.abs(res[:, clag:-clag] - 0.5 * (res[:, : -2 * clag] + res[:, 2 * clag :])),
+                    0.0,
+                )
+                if not any_nonfin:
+                    mad_c = np.median(curv_inner, axis=1) * 1.4826 + 1e-6
+                else:
+                    mad_c = np.full(n_ch, 10.0, dtype=np.float64)
+                    for ch_m in range(n_ch):
+                        if np.any(fin_curv[ch_m]):
+                            mad_c[ch_m] = float(np.median(curv_inner[ch_m, fin_curv[ch_m]])) * 1.4826 + 1e-6
                 thr_c = np.maximum(self.huber_delta_uv * 1.8, self.spike_mad_thresh * mad_c)[:, None]
                 cand = np.zeros((n_ch, L), dtype=bool)
-                cand[:, 4:-4] = curv_inner > thr_c
+                cand[:, clag:-clag] = (curv_inner > thr_c) & fin_curv
                 hw = self.mask_half_samples
                 if hw > 0 and np.any(cand):
                     padded = np.pad(cand, ((0, 0), (hw, hw)), mode="constant", constant_values=False)
                     dilated = np.lib.stride_tricks.sliding_window_view(padded, 2 * hw + 1, axis=1).any(axis=-1)
                 else:
                     dilated = cand
-                dilated[:, :4] = False  # Keep first 4 post-blanking samples anchored
-                new_mask = np.where(dilated, 0.08, 1.0)
-                keep_ch = np.mean(new_mask > 0.5, axis=1) >= 0.55
+                dilated[:, :clag] = False
+                new_mask = np.where(fin, np.where(dilated, 0.08, 1.0), 0.0)
+                keep_ch = np.sum(new_mask > 0.5, axis=1) >= (0.55 * np.maximum(1, n_fin_ch))
                 spike_mask = np.where(keep_ch[:, None], new_mask, spike_mask)
 
         out = np.zeros((n_ch, n_t), dtype=np.float64)
-        out[:, sat_idx:] = Y - coef @ A.T
+        out[:, sat_idx:] = np.where(fin & valid_ch[:, None], Y - coef @ A.T, 0.0)
 
-        if spatial_common_mode and n_ch >= 4 and L >= self.n_modes + 4:
+        if spatial_common_mode and int(np.sum(valid_ch)) >= 4 and L >= n_basis_modes + 4:
             seg = out[:, sat_idx:]
-            cm = np.median(seg, axis=0)
-            cm_smooth = A @ np.linalg.solve(A.T @ A + R_mat[0], A.T @ cm)
-            denom = float(np.dot(cm_smooth, cm_smooth)) + 1e-9
-            if denom > 1.0:
-                alphas = np.clip((seg @ cm_smooth) / denom, -2.5, 2.5)
-                out[:, sat_idx:] -= alphas[:, None] * cm_smooth[None, :]
+            if not any_nonfin and bool(np.all(valid_ch)):
+                cm = np.median(seg, axis=0)
+                cm_smooth = A @ np.linalg.solve(A.T @ A + R_mat[0], A.T @ cm)
+                denom = float(np.dot(cm_smooth, cm_smooth)) + 1e-9
+                if denom > 1.0:
+                    alphas = np.clip((seg @ cm_smooth) / denom, -2.5, 2.5)
+                    out[:, sat_idx:] -= alphas[:, None] * cm_smooth[None, :]
+            else:
+                # Dead-channel & NaN-resilient CM aggregation: exclude dead channels & non-finite input samples
+                cm = np.zeros(L, dtype=np.float64)
+                cm_valid = np.zeros(L, dtype=bool)
+                for t_rel in range(L):
+                    elig = valid_ch & fin[:, t_rel]
+                    if int(np.sum(elig)) >= 4:
+                        cm[t_rel] = float(np.median(seg[elig, t_rel]))
+                        cm_valid[t_rel] = True
+                if int(np.sum(cm_valid)) >= n_basis_modes + 4:
+                    A_v = A[cm_valid]
+                    cm_smooth = A @ np.linalg.solve(A_v.T @ A_v + R_mat[0], A_v.T @ cm[cm_valid])
+                    for ch in np.flatnonzero(valid_ch):
+                        v_mask = cm_valid & fin[ch]
+                        if not np.any(v_mask):
+                            continue
+                        cs_sub = cm_smooth[v_mask]
+                        denom_c = float(np.dot(cs_sub, cs_sub)) + 1e-9
+                        if denom_c > 1.0:
+                            alpha = float(np.clip(np.dot(seg[ch, v_mask], cs_sub) / denom_c, -2.5, 2.5))
+                            seg[ch, v_mask] -= alpha * cs_sub
         return out
 
+    @staticmethod
+    def _safe_row_median(mat: np.ndarray, fallback: Optional[np.ndarray] = None) -> np.ndarray:
+        """Per-channel median ignoring NaN/Inf without warning or poisoning healthy samples."""
+        n_ch = mat.shape[0]
+        if mat.shape[1] == 0:
+            return np.zeros(n_ch, dtype=np.float64) if fallback is None else fallback.copy()
+        fin = np.isfinite(mat)
+        if bool(np.all(fin)):
+            return np.median(mat, axis=1)
+        out = np.zeros(n_ch, dtype=np.float64) if fallback is None else fallback.copy()
+        for ch in range(n_ch):
+            vals = mat[ch, fin[ch]]
+            if len(vals) > 0:
+                out[ch] = float(np.median(vals))
+        return out
 
-def baseline_smarta_online(
-    raw: np.ndarray,
-    sat_end: np.ndarray,
-    ema_alpha: float = 0.25,
-) -> np.ndarray:
-    """SMARTA+-style real-time causal dynamic template + DC baseline tracker (2024-2025 baseline).
+    def erase_continuous_pulses(
+        self,
+        voltage_ch_t: np.ndarray,
+        stim_pulse_starts: Sequence[int],
+        window_samples: int = 78,
+        sat_blank_samples: Optional[int] = 22,
+        spatial_common_mode: bool = False,
+        preserve_baseline: bool = True,
+        edge_taper_samples: int = 6,
+        rail_uv: Optional[float] = 3000.0,
+        use_native: bool = True,
+    ) -> np.ndarray:
+        """Erase pulses inside a continuous recording without creating DC/LFP step discontinuities.
 
-    Maintains a causal exponential moving average (EMA) artifact template per channel across
-    consecutive pulses + per-pulse DC offset removal. Fast & online, but inherits the template-
-    subtraction vulnerability to time-locked evoked spikes and abrupt variable-current pulses.
-    """
-    n_p, n_c, n_t = raw.shape
-    out = np.zeros_like(raw, dtype=np.float64)
-    tmpl = np.zeros((n_c, n_t), dtype=np.float64)
-    has_init = np.zeros(n_c, dtype=bool)
-    for p in range(n_p):
-        for c in range(n_c):
-            s = int(sat_end[p, c])
-            seg = raw[p, c, s:].astype(np.float64)
-            if not has_init[c]:
-                tmpl[c, s:] = seg
-                has_init[c] = True
-                # First pulse falls back to simple median DC subtraction
-                out[p, c, s:] = seg - float(np.median(seg))
-            else:
-                # Optimal scalar gain + DC fit against causal running template (SMARTA+ adaptive scaling)
-                t_seg = tmpl[c, s:]
-                X = np.column_stack([t_seg, np.ones(len(seg), dtype=np.float64)])
-                w, *_ = np.linalg.lstsq(X, seg, rcond=None)
-                w[0] = float(np.clip(w[0], 0.2, 3.0))
-                out[p, c, s:] = seg - (X @ w)
-                # Causal EMA update for next pulse
-                tmpl[c, s:] = (1.0 - ema_alpha) * t_seg + ema_alpha * seg
-    return out
+        Sorts `stim_pulse_starts` chronologically and automatically clamps each pulse's erasure
+        window to `min(window_samples, next_pulse_start - p0, n_t - p0)` so high-rate stimulation
+        trains (e.g., 200-333 Hz ICMS where `IPI < window_samples`) never fit across the next
+        pulse's saturation rail.
 
+        When `preserve_baseline=True`, anchors each cleaned window back to the local pre/post
+        baseline (ignoring non-finite samples so isolated NaNs never poison a pulse window) and
+        applies a raised-cosine blend over the final `edge_taper_samples` into the trailing trace.
+        """
+        cleaned = np.asarray(voltage_ch_t, dtype=np.float64).copy()
+        n_ch, n_t = cleaned.shape
+        sorted_starts = sorted(int(p) for p in stim_pulse_starts)
+        n_pulses = len(sorted_starts)
 
-def baseline_eraasr_full_3stage(
-    raw: np.ndarray,
-    sat_end: np.ndarray,
-    n_ch_pcs: int = 3,
-    n_pulse_pcs: int = 2,
-    omit_ch_bw: int = 1,
-) -> np.ndarray:
-    """Faithful Offline Sequential ERAASR-PCR (O'Shea & Shenoy 2018, eraasr_example.m).
-
-    Stage 1: Leave-bandwidth-out channel PCR across the multi-electrode array (per pulse).
-    Stage 2: Leave-one-out pulse/trial PCR per channel with mild Tikhonov stabilization.
-    Strictly offline (requires entire multi-channel multi-pulse tensor in memory!).
-    """
-    n_p, n_c, n_t = raw.shape
-    s_max = int(np.max(sat_end))
-    L = n_t - s_max
-    if L < 8:
-        return np.zeros_like(raw, dtype=np.float64)
-
-    X = raw[:, :, s_max:].astype(np.float64).copy()  # (n_p, n_c, L)
-
-    # Stage 1: Sequential PCR across channels (per pulse, using mean-centered non-neighboring channels!)
-    X_s1 = X.copy()
-    if n_c >= 4 and n_ch_pcs > 0:
-        for p in range(n_p):
-            Mp = X[p]  # (n_c, L)
-            for ch in range(n_c):
-                other_ch = [j for j in range(n_c) if abs(j - ch) > omit_ch_bw]
-                if len(other_ch) < 2:
-                    continue
-                M_o = Mp[other_ch]  # (n_o, L)
-                U, S_v, Vt = np.linalg.svd(M_o, full_matrices=False)
-                k = min(n_ch_pcs, Vt.shape[0])
-                Bp = np.column_stack([Vt[:k].T, np.ones(L, dtype=np.float64)])
-                reg = 1e-3 * np.eye(Bp.shape[1])
-                coef = np.linalg.solve(Bp.T @ Bp + reg, Bp.T @ Mp[ch])
-                X_s1[p, ch] = Mp[ch] - Bp @ coef
-
-    # Stage 2: Leave-one-out PCR across pulses/trials per channel
-    X_s2 = X_s1.copy()
-    if n_p >= 4 and n_pulse_pcs > 0:
-        for ch in range(n_c):
-            M_ch = X_s1[:, ch, :]  # (n_p, L)
-            for p in range(n_p):
-                others = np.delete(M_ch, p, axis=0)
-                U, S_v, Vt = np.linalg.svd(others, full_matrices=False)
-                k = min(n_pulse_pcs, Vt.shape[0])
-                Bp = Vt[:k].T
-                reg = 1e-3 * np.eye(k)
-                coef = np.linalg.solve(Bp.T @ Bp + reg, Bp.T @ M_ch[p])
-                X_s2[p, ch] = M_ch[p] - Bp @ coef
-
-    out = np.zeros_like(raw, dtype=np.float64)
-    out[:, :, s_max:] = X_s2
-    return out
-
-
-# =============================================================================
-# Baselines: High-Pass Butterworth, SALPA (Cubic Polynomial), Median Template, ERAASR-PCA
-# =============================================================================
-
-def baseline_highpass_butter(
-    raw: np.ndarray,
-    sat_end: np.ndarray,
-    fs_hz: float = 30_000.0,
-    cutoff_hz: float = 300.0,
-) -> np.ndarray:
-    """Standard causal 3rd-order 300 Hz Butterworth high-pass filter after blanking."""
-    sos = butter(3, cutoff_hz / (0.5 * fs_hz), btype="highpass", output="sos")
-    out = np.zeros_like(raw)
-    n_p, n_c, _ = raw.shape
-    for p in range(n_p):
-        for c in range(n_c):
-            s = int(sat_end[p, c])
-            seg = raw[p, c, s:]
-            if len(seg) > 12:
-                # Subtract initial sample to minimize step jump (still rings on fast slope!)
-                out[p, c, s:] = sosfilt(sos, seg - seg[0])
-    return out
-
-
-def baseline_salpa(
-    raw: np.ndarray,
-    sat_end: np.ndarray,
-    fs_hz: float = 30_000.0,
-    half_win_ms: float = 1.5,
-) -> np.ndarray:
-    """SALPA (Wagenaar & Potter 2002): sliding local cubic polynomial subtraction."""
-    hw = max(5, int(round(half_win_ms * fs_hz / 1000.0)))
-    # Precompute Savitzky-Golay-style central cubic smoother weights + edge Vandermonde
-    x_full = np.arange(-hw, hw + 1, dtype=np.float64)
-    V_full = np.vander(x_full, N=4, increasing=True)
-    # Center row of projection matrix V (V^T V)^{-1} V^T
-    center_w = np.linalg.pinv(V_full)[0]
-
-    out = np.zeros_like(raw)
-    n_p, n_c, n_t = raw.shape
-    for p in range(n_p):
-        for c in range(n_c):
-            s = int(sat_end[p, c])
-            seg = raw[p, c, s:]
-            L = len(seg)
-            if L <= 2 * hw + 2:
+        for idx_p, p0 in enumerate(sorted_starts):
+            if p0 < 0 or p0 >= n_t:
                 continue
-            est = np.zeros(L, dtype=np.float64)
-            # Interior points via fast convolution
-            est[hw : L - hw] = np.convolve(seg, center_w[::-1], mode="valid")
-            # Left edge (critical early monosynaptic window!): fit cubic on first 2*hw+1 samples
-            coef_l = np.linalg.lstsq(V_full, seg[: 2 * hw + 1], rcond=None)[0]
-            est[:hw] = V_full[:hw] @ coef_l
-            # Right edge
-            coef_r = np.linalg.lstsq(V_full, seg[L - (2 * hw + 1) :], rcond=None)[0]
-            est[L - hw :] = V_full[hw + 1 :] @ coef_r
-            out[p, c, s:] = seg - est
-    return out
+            next_p0 = sorted_starts[idx_p + 1] if (idx_p + 1 < n_pulses) else n_t
+            eff_win = min(int(window_samples), next_p0 - p0, n_t - p0)
+            if eff_win <= 0:
+                continue
+            sat_eff: Optional[int] = (
+                None if sat_blank_samples is None else min(max(0, int(sat_blank_samples)), eff_win - 1)
+            )
+            seg = cleaned[:, p0 : p0 + eff_win]
+            erased = self.erase_array_pulse(
+                seg,
+                sat_idx=sat_eff,
+                spatial_common_mode=spatial_common_mode,
+                use_native=use_native,
+                rail_uv=rail_uv,
+            )
+            if preserve_baseline:
+                seg_has_fin = np.any(np.isfinite(seg), axis=1)
+                pre_lo = max(0, p0 - 16)
+                pre_base = self._safe_row_median(cleaned[:, pre_lo:p0]) if p0 > pre_lo else np.zeros(n_ch)
+                post_start = p0 + eff_win
+                # Only sample post-pulse baseline if it does not collide with the next pulse!
+                post_hi = min(next_p0, post_start + 16)
+                post_base = (
+                    self._safe_row_median(cleaned[:, post_start:post_hi], fallback=pre_base)
+                    if post_hi > post_start
+                    else pre_base
+                )
+                ramp = np.linspace(0.0, 1.0, eff_win, dtype=np.float64)[None, :]
+                local_base = (1.0 - ramp) * pre_base[:, None] + ramp * post_base[:, None]
+                erased = np.where(seg_has_fin[:, None], erased + local_base, 0.0)
+
+                # Raised-cosine edge taper over the final `edge_taper_samples` when not clipped by next pulse
+                taper_n = min(max(0, int(edge_taper_samples)), max(0, eff_win - (sat_eff or 0) - 4))
+                if taper_n >= 2 and post_hi > post_start:
+                    # Estimate trailing residual offset robustly across the final few samples (spike-resistant)
+                    tail_k = min(5, taper_n)
+                    tail_end = self._safe_row_median(erased[:, -tail_k:], fallback=post_base)
+                    edge_diff = np.where(seg_has_fin, post_base - tail_end, 0.0)[:, None]
+                    w_cos = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, taper_n, dtype=np.float64)))[None, :]
+                    # Smoothly close any residual DC seam offset while capping correction to protect seam spikes
+                    erased[:, -taper_n:] = erased[:, -taper_n:] + w_cos * np.clip(edge_diff, -40.0, 40.0)
+            cleaned[:, p0 : p0 + eff_win] = erased
+        return cleaned
 
 
-def baseline_median_template(raw: np.ndarray, sat_end: np.ndarray) -> np.ndarray:
-    """Offline per-channel median pulse template subtraction."""
-    out = np.zeros_like(raw)
-    n_p, n_c, _ = raw.shape
-    for c in range(n_c):
-        tmpl = np.median(raw[:, c, :], axis=0)
-        for p in range(n_p):
-            s = int(sat_end[p, c])
-            out[p, c, s:] = raw[p, c, s:] - tmpl[s:]
-    return out
+class StreamingWarburgRLSEraser:
+    """Ultra-low-latency strictly causal sample-by-sample Warburg RLS artifact eraser (v0.2.0).
 
+    Solves the block-window algorithmic latency bottleneck of `JointWarburgSparseEraser`
+    (`2.6–15 ms` window fill): warms up over just `warmup_samples` (default `10` samples =
+    **`0.33 ms` @ 30 kHz**), then emits each cleaned sample causally with `1`-sample (`33 µs`)
+    latency using Huber-gated Recursive Least Squares on the signed Warburg exponential basis.
+    Dispatches automatically to zero-`malloc` C11 `ephys_artifact_erase_rls_f32` when compiled.
+    """
 
-def baseline_eraasr_pca(raw: np.ndarray, sat_end: np.ndarray, n_pcs: int = 3) -> np.ndarray:
-    """ERAASR-style multi-channel/multi-pulse PCA regression baseline (offline)."""
-    out = np.zeros_like(raw)
-    n_p, n_c, n_t = raw.shape
-    s_max = int(np.max(sat_end))
-    # Build matrix across all (pulse, channel) trajectories post-desaturation
-    X = raw[:, :, s_max:].reshape(n_p * n_c, n_t - s_max)
-    # Remove top-K principal temporal modes (shared artifact shapes)
-    U, S, Vt = np.linalg.svd(X, full_matrices=False)
-    k = min(n_pcs, Vt.shape[0])
-    recon = (U[:, :k] * S[:k]) @ Vt[:k, :]
-    clean_mat = (X - recon).reshape(n_p, n_c, n_t - s_max)
-    out[:, :, s_max:] = clean_mat
-    return out
+    def __init__(
+        self,
+        fs_hz: float = 30_000.0,
+        n_modes: int = 5,
+        tau_min_ms: float = 0.16,
+        tau_max_ms: float = 8.0,
+        huber_delta_uv: float = 16.0,
+        ridge_eps: float = 2e-2,
+        warmup_samples: int = 10,
+        lambda_rls: float = 1.0,
+    ) -> None:
+        self.fs_hz = float(fs_hz)
+        self.n_modes = int(n_modes)
+        self.tau_min_ms = float(tau_min_ms)
+        self.tau_max_ms = float(tau_max_ms)
+        self.taus_ms = np.geomspace(self.tau_min_ms, self.tau_max_ms, self.n_modes)
+        self.huber_delta_uv = float(huber_delta_uv)
+        self.ridge_eps = float(ridge_eps)
+        self.warmup_samples = max(0, int(warmup_samples))
+        self.lambda_rls = float(lambda_rls)
 
+    def algorithmic_latency_ms(self) -> float:
+        return (1000.0 * self.warmup_samples) / self.fs_hz
 
-# =============================================================================
-# Strict Spike Detection & Waveform Fidelity Evaluator
-# =============================================================================
+    def memory_bytes(self) -> int:
+        K = self.n_modes + 1
+        return int((K * K + 3 * K) * 8)  # f64 P matrix + theta + decay + phi
 
-def detect_spikes_mad(
-    cleaned: np.ndarray,
-    sat_end: np.ndarray,
-    fs_hz: float = 30_000.0,
-    thresh_sigma: float = 4.6,
-    refract_ms: float = 1.0,
-) -> List[Tuple[int, int, int]]:
-    """Standard negative-peak threshold detector using robust late-window MAD sigma."""
-    n_p, n_c, n_t = cleaned.shape
-    refract = max(1, int(round(refract_ms * fs_hz / 1000.0)))
-    # Estimate per-channel noise sigma robustly from late portion of traces
-    late_start = int(round(0.45 * n_t))
-    detections: List[Tuple[int, int, int]] = []
-    for c in range(n_c):
-        late_vals = cleaned[:, c, late_start:].ravel()
-        sigma = max(4.0, float(np.median(np.abs(late_vals - np.median(late_vals)))) * 1.4826)
-        thr = -thresh_sigma * sigma
-        for p in range(n_p):
-            s = int(sat_end[p, c])
-            tr = cleaned[p, c]
-            i = s + 1
-            while i < n_t - 1:
-                if tr[i] < thr and tr[i] <= tr[i - 1] and tr[i] <= tr[i + 1]:
-                    # Local minimum within refractory window
-                    end_w = min(n_t, i + refract)
-                    best_i = i + int(np.argmin(tr[i:end_w]))
-                    detections.append((p, c, best_i))
-                    i = best_i + refract
+    def _c_params(self):
+        from ._native import CArtifactParams
+
+        return CArtifactParams(
+            fs_hz=float(self.fs_hz),
+            n_modes=int(self.n_modes),
+            tau_min_ms=float(self.tau_min_ms),
+            tau_max_ms=float(self.tau_max_ms),
+            huber_delta_uv=float(self.huber_delta_uv),
+            n_outer_peel=1,
+            n_irls_iters=1,
+            ridge_eps=float(self.ridge_eps),
+            mask_half_samples=5,
+            spike_mad_thresh=3.5,
+        )
+
+    def erase_single_trace(
+        self,
+        trace: np.ndarray,
+        sat_idx: Optional[int] = 22,
+        rail_uv: Optional[float] = 3000.0,
+        use_native: bool = True,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        tr = np.asarray(trace, dtype=np.float64)
+        n_t = len(tr)
+        if sat_idx is None:
+            sat_idx = _detect_desaturation_idx(tr, rail_uv=rail_uv, margin=2)
+        sat_idx = min(max(0, int(sat_idx)), n_t)
+
+        if use_native:
+            from ._native import has_native_c11, native_erase_rls_f32
+
+            if has_native_c11():
+                res = native_erase_rls_f32(
+                    self._c_params(), tr, sat_idx, self.warmup_samples, self.lambda_rls
+                )
+                if res is not None:
+                    return res
+
+        cleaned = np.zeros(n_t, dtype=np.float64)
+        artifact = np.where(np.isfinite(tr), tr, 0.0)
+        L = n_t - sat_idx
+        if L <= 0:
+            return cleaned, artifact
+
+        M = self.n_modes
+        K = M + 1
+        dt_ms = 1000.0 / self.fs_hz
+        decay = np.exp(-dt_ms / self.taus_ms)
+        reg_diag = np.empty(K, dtype=np.float64)
+        reg_diag[:M] = self.ridge_eps * (self.tau_min_ms / self.taus_ms) ** 0.75
+        reg_diag[M] = 1e-3
+
+        P = np.diag(1.0 / np.maximum(reg_diag, 1e-8))
+        theta = np.zeros(K, dtype=np.float64)
+        e_cur = np.ones(M, dtype=np.float64)
+        phi = np.ones(K, dtype=np.float64)
+        lam = self.lambda_rls
+        inv_lam = 1.0 / lam
+        huber_d = max(1.0, self.huber_delta_uv)
+        refract_samples = int(np.floor(0.0011 * self.fs_hz + 0.5))
+        ema_abs_e = 0.5 * huber_d
+        freeze_cnt = 0
+        wu = min(self.warmup_samples, L)
+
+        for t in range(L):
+            phi[:M] = e_cur
+            e_cur *= decay
+            phi[M] = 1.0
+            y = tr[sat_idx + t]
+            if not np.isfinite(y):
+                cleaned[sat_idx + t] = 0.0
+                artifact[sat_idx + t] = float(phi @ theta)
+                continue
+            pred = float(phi @ theta)
+            err = float(y) - pred
+            w = 1.0
+            if t >= wu:
+                if freeze_cnt > 0:
+                    w = 0.0
+                    freeze_cnt -= 1
                 else:
-                    i += 1
-    return detections
+                    delta = max(huber_d, 2.2 * ema_abs_e)
+                    ae = abs(err)
+                    if ae > 2.2 * delta:
+                        w = 0.0
+                        freeze_cnt = refract_samples
+                    elif ae > delta:
+                        u = (ae - delta) / (1.2 * delta)
+                        t_w = 1.0 - u * u
+                        w = t_w * t_w
+                    if ae <= 2.2 * delta:
+                        ema_abs_e = 0.92 * ema_abs_e + 0.08 * ae
+            if w > 1e-9:
+                Pphi = P @ phi
+                denom = max(1e-12, lam + w * float(phi @ Pphi))
+                gain = (w / denom) * Pphi
+                theta += gain * err
+                P = (P - np.outer(gain, Pphi)) * inv_lam
+                P = 0.5 * (P + P.T)
+                idx_d = np.diag_indices(K)
+                P[idx_d] = np.maximum(P[idx_d], 1e-10)
+            art_emit = float(phi @ theta) if t < wu else pred
+            cleaned[sat_idx + t] = float(y) - art_emit
+            artifact[sat_idx + t] = art_emit
 
+        return cleaned, artifact
 
-def evaluate_artifact_removal(
-    cleaned: np.ndarray,
-    data: Dict[str, object],
-    cfg: StimArtifactConfig,
-) -> Dict[str, float]:
-    """Evaluate Early Monosynaptic F1 (0.5-3.0 ms), Full F1, Waveform r, and Artifact RMS."""
-    sat_end = data["sat_end"]
-    true_spikes = data["true_spikes"]
-    gt_events = data["spike_events"]
-    tol_samp = max(2, int(round(0.35 * cfg.fs_hz / 1000.0)))
-    early_lo = int(round(cfg.early_window_ms[0] * cfg.fs_hz / 1000.0))
-    early_hi = int(round(cfg.early_window_ms[1] * cfg.fs_hz / 1000.0))
-
-    # Threshold sweep over reasonable clinical MAD multipliers to avoid unfair threshold mismatch
-    best_full_f1 = -1.0
-    best_metrics: Dict[str, float] = {}
-    for mult in (4.0, 4.5, 5.0, 5.5, 6.0):
-        dets = detect_spikes_mad(cleaned, sat_end, cfg.fs_hz, thresh_sigma=mult)
-        by_pc_det: Dict[Tuple[int, int], List[int]] = {}
-        for p, c, idx in dets:
-            by_pc_det.setdefault((p, c), []).append(idx)
-
-        tp_all, fp_all, fn_all = 0, 0, 0
-        tp_early, fp_early, fn_early = 0, 0, 0
-        matched_det_keys = set()
-
-        for p, c, gt_idx, _ in gt_events:
-            if gt_idx < int(sat_end[p, c]):
-                continue
-            is_early = early_lo <= gt_idx <= early_hi
-            cands = by_pc_det.get((p, c), [])
-            best_d = None
-            best_dist = tol_samp + 1
-            for d_idx in cands:
-                if (p, c, d_idx) in matched_det_keys:
-                    continue
-                dist = abs(d_idx - gt_idx)
-                if dist <= tol_samp and dist < best_dist:
-                    best_dist = dist
-                    best_d = d_idx
-            if best_d is not None:
-                matched_det_keys.add((p, c, best_d))
-                tp_all += 1
-                if is_early:
-                    tp_early += 1
-            else:
-                fn_all += 1
-                if is_early:
-                    fn_early += 1
-
-        for p, c, d_idx in dets:
-            if (p, c, d_idx) not in matched_det_keys:
-                fp_all += 1
-                if early_lo <= d_idx <= early_hi:
-                    fp_early += 1
-
-        f1_all = (2.0 * tp_all) / max(1, 2 * tp_all + fp_all + fn_all)
-        f1_early = (2.0 * tp_early) / max(1, 2 * tp_early + fp_early + fn_early)
-        if f1_all > best_full_f1:
-            best_full_f1 = f1_all
-            best_metrics = {
-                "full_f1": round(f1_all, 4),
-                "early_0p5_3ms_f1": round(f1_early, 4),
-                "early_recall": round(tp_early / max(1, tp_early + fn_early), 4),
-                "early_precision": round(tp_early / max(1, tp_early + fp_early), 4),
-                "fp_per_pulse_ch": round(fp_all / float(cfg.n_pulses * cfg.n_channels), 4),
-                "best_sigma_mult": mult,
-            }
-
-    # Residual artifact RMS (outside spike windows) and spike waveform Pearson r
-    n_p, n_c, n_t = cleaned.shape
-    resid_sq = []
-    wf_corrs = []
-    half_wf = int(round(0.45 * cfg.fs_hz / 1000.0))
-    for p in range(n_p):
-        for c in range(n_c):
-            s = int(sat_end[p, c])
-            diff = cleaned[p, c, s:] - true_spikes[p, c, s:]
-            resid_sq.append(float(np.mean(diff ** 2)))
-    for p, c, gt_idx, _ in gt_events:
-        s = int(sat_end[p, c])
-        lo = max(s, gt_idx - half_wf)
-        hi = min(n_t, gt_idx + half_wf)
-        if hi - lo < 10:
-            continue
-        gt_w = true_spikes[p, c, lo:hi]
-        est_w = cleaned[p, c, lo:hi]
-        if np.std(gt_w) > 1e-6 and np.std(est_w) > 1e-6:
-            wf_corrs.append(float(np.corrcoef(gt_w, est_w)[0, 1]))
-
-    best_metrics["residual_rms_uv"] = round(float(np.sqrt(np.mean(resid_sq))), 2)
-    best_metrics["spike_waveform_r"] = round(float(np.mean(wf_corrs)) if wf_corrs else 0.0, 4)
-    return best_metrics
-
-
-def run_stim_artifact_benchmark(cfg: Optional[StimArtifactConfig] = None) -> Dict[str, object]:
-    """Run controlled A/B benchmark comparing Warburg-Bernstein against 4 SOTA baselines."""
-    cfg = cfg or StimArtifactConfig()
-    data = simulate_closed_loop_stim_dataset(cfg)
-    raw = data["raw"]
-    sat_end = data["sat_end"]
-    n_traces = cfg.n_pulses * cfg.n_channels
-
-    results: Dict[str, Dict[str, float]] = {}
-
-    # 1. Baseline: High-Pass Butterworth (300 Hz)
-    t0 = time.perf_counter()
-    c_hp = baseline_highpass_butter(raw, sat_end, cfg.fs_hz)
-    dt_hp = (time.perf_counter() - t0) * 1e6 / n_traces
-    results["butterworth_300hz"] = {**evaluate_artifact_removal(c_hp, data, cfg), "us_per_trace": round(dt_hp, 1)}
-
-    # 2. Baseline: SALPA (local cubic polynomial)
-    t0 = time.perf_counter()
-    c_salpa = baseline_salpa(raw, sat_end, cfg.fs_hz)
-    dt_salpa = (time.perf_counter() - t0) * 1e6 / n_traces
-    results["salpa_cubic"] = {**evaluate_artifact_removal(c_salpa, data, cfg), "us_per_trace": round(dt_salpa, 1)}
-
-    # 3. Baseline: Offline Median Template Subtraction
-    t0 = time.perf_counter()
-    c_tmpl = baseline_median_template(raw, sat_end)
-    dt_tmpl = (time.perf_counter() - t0) * 1e6 / n_traces
-    results["median_template_offline"] = {**evaluate_artifact_removal(c_tmpl, data, cfg), "us_per_trace": round(dt_tmpl, 1)}
-
-    # 4. Baseline: Offline ERAASR-style Multi-Channel PCA
-    t0 = time.perf_counter()
-    c_pca = baseline_eraasr_pca(raw, sat_end, n_pcs=3)
-    dt_pca = (time.perf_counter() - t0) * 1e6 / n_traces
-    results["eraasr_pca_offline"] = {**evaluate_artifact_removal(c_pca, data, cfg), "us_per_trace": round(dt_pca, 1)}
-
-    # 5. Ablation: Warburg-Bernstein Cone WITHOUT Huber-IRLS (L2 NNLS only)
-    wb_l2 = WarburgBernsteinEraser(fs_hz=cfg.fs_hz, use_huber=False)
-    t0 = time.perf_counter()
-    c_wb_l2 = np.zeros_like(raw)
-    for p in range(cfg.n_pulses):
-        for c in range(cfg.n_channels):
-            c_wb_l2[p, c], _ = wb_l2.erase_single_trace(raw[p, c], cfg.rail_uv, int(sat_end[p, c]))
-    dt_wbl2 = (time.perf_counter() - t0) * 1e6 / n_traces
-    results["warburg_cone_l2_ablation"] = {**evaluate_artifact_removal(c_wb_l2, data, cfg), "us_per_trace": round(dt_wbl2, 1)}
-
-    # 6. Full Solution: Warburg-Bernstein Completely-Monotone Cone + Huber-IRLS
-    wb_full = WarburgBernsteinEraser(fs_hz=cfg.fs_hz, use_huber=True)
-    t0 = time.perf_counter()
-    c_wb = np.zeros_like(raw)
-    for p in range(cfg.n_pulses):
-        for c in range(cfg.n_channels):
-            c_wb[p, c], _ = wb_full.erase_single_trace(raw[p, c], cfg.rail_uv, int(sat_end[p, c]))
-    dt_wb = (time.perf_counter() - t0) * 1e6 / n_traces
-    results["warburg_bernstein_huber"] = {
-        **evaluate_artifact_removal(c_wb, data, cfg),
-        "us_per_trace": round(dt_wb, 1),
-        "sram_bytes": wb_full.memory_bytes(),
-    }
-
-    return {
-        "problem": "Sub-Millisecond Closed-Loop Stimulation Artifact Erasure",
-        "config": cfg.__dict__,
-        "n_gt_spikes": len(data["spike_events"]),
-        "arms": results,
-    }
+    def erase_array_pulse(
+        self,
+        traces_ch_t: np.ndarray,
+        sat_idx: Optional[int] = 22,
+        rail_uv: Optional[float] = 3000.0,
+        use_native: bool = True,
+    ) -> np.ndarray:
+        traces = np.asarray(traces_ch_t, dtype=np.float64)
+        n_ch, n_t = traces.shape
+        out = np.zeros((n_ch, n_t), dtype=np.float64)
+        for ch in range(n_ch):
+            out[ch], _ = self.erase_single_trace(traces[ch], sat_idx=sat_idx, rail_uv=rail_uv, use_native=use_native)
+        return out

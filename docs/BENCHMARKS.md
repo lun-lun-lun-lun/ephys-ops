@@ -1,0 +1,19 @@
+# Real-Data Validation Protocols & Honest Scope (`docs/BENCHMARKS.md`)
+
+All experimental benchmarks live in `scripts/validate_real_datasets.py`, `scripts/validate_extended_real_datasets.py`,
+and `scripts/validate_biophysical_closed_loop.py`. Both real-data scripts gracefully skip PyTorch GRU baselines if
+`torch` is not installed (`pip install -e ".[validation]"` to include `torch` and `h5py`).
+
+## Public Datasets Used
+1. **ERAASR Macaque Motor Cortex (`30 kHz`, O'Shea & Shenoy 2018):**
+   - 4 hybrid regimes (`1A` standard, `1B` time-locked evoked, `1C` varying gain, `1D` OOD flipped polarity) + 1,600 unmodified non-hybrid pulses (evaluated via raw single-channel MUA `< 1.5 ms` threshold-crossing violation rate, spontaneous waveform cosine similarity, and post-stim/spontaneous MAD ratio against both 250 Hz HPF `residual_to_spont_mad_ratio` and broadband `residual_to_spont_broadband_mad_ratio`).
+   - **Baseline disclosure:** `baseline_ema_template_online` (aliased as `baseline_smarta_online`) is a lightweight causal EMA + scalar gain/DC tracker—NOT published manifold-shrinkage SMARTA+. `baseline_eraasr_full_3stage` supports 2-stage and 3-stage PCR + optional 250 Hz post-HPF, and omits ERAASR's 10× upsample alignment; note that the optional `eraasr_offline_3stage_pcr_hp250` arm applies a 4th-order 250 Hz HPF (`4 ms` period) to an isolated 56-sample (`1.87 ms`) snippet, which introduces edge ringing compared to continuous-stream filtering. On short 56-sample windows (1.87 ms), SALPA requires `half_win_ms=0.5`, which is narrower than Wagenaar & Potter's standard `1.5–3.0 ms`.
+2. **IBL Neuropixels 1.0 (`384`-ch @ `30 kHz`) & DANDI 000618 SpikeForest Paired Patch-Clamp:**
+   - IBL hybrid benchmark extracts a 1D single-column 64-ch bank (8 units = `128` extrapolated units @ 1,024 ch) with 95 µm opposite stretch + abrupt jump @ 1.40 s under both CubicSpline and non-inverse-crime Lanczos-3 drift; reports both raw 1,024-ch power and `256u`-normalized power transparently.
+   - DANDI 000618 (`Boyden32c` 32-ch probe with 2D `ProbeGeometry` + strictly causal `preprocess_bandpass_car`, and `m26-cell1` 4-ch tetrode) uses 100% genuine paired patch-clamp ground truth (calibration prefix GT spikes aligned to their local extracellular trough strictly within the calibration window, with lag-tolerant deduplication against cold-start neighbor templates and zero test leakage). Both `enable_drift=False` (`static_peeling`) and `enable_drift=True` (`drift_enabled`) are reported explicitly.
+3. **DANDI 001603 (5 Living Human Brain Organoids, Sharf et al. 2022) & DANDI 000458 (Allen Stimulated Cortex):**
+   - Chronological splits, 500 ms (organoids) and 280 ms (`U != 0` vs `U = 0` blind ablation) open-loop rollouts, including lossless `int64`-acc Q1.15 fixed-point inference.
+4. **DANDI 000688 (Miller Lab Monkey Chewie, Day 0 → +19, +29, +62) & DANDI 000626 (Monkey G):**
+   - Evaluates `true_fgw` (with exact `2×` Peyré 2016 / POT Fréchet gradient) and `spectral_procrustes` alongside **4D, 8D, and 10D PCA-Procrustes** (Gallego et al. motor-cortex manifold dimensionality) so comparisons remain transparent and non-cherry-picked. Cross-organoid unsupervised transfer (`C4b`, `DANDI 001603`, `eps=0.10`) explicitly reports both a 1-line degree-centrality baseline (`degree_centrality_no_gw_spearman_rho`) and random permutation chance so graph-centrality preservation is clearly separated from functional task transfer.
+5. **Independent Biophysical Pre-Wetware Testbed (`validate_biophysical_closed_loop.py`):**
+   - 3D Izhikevich E/I + per-synapse distance-dependent axonal conduction delays (`1.0–3.5 ms`) + Bi & Poo STDP + volume conduction + fractional CPE artifact (`t^-0.62 cos`), with identical background noise (`extra_noise_scale=1.0`) across all 4 arms (symplectic, energy-matched sham, no-stim, and pure anti-Hebbian STDP polarity inversion). Pre-wetware simulation only, NOT physical living wetware.

@@ -1,0 +1,152 @@
+name: ephys-ops CI (C11, ASan/UBSan & Python Fallback)
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+
+jobs:
+  native-c11-and-asan:
+    name: Native C11 + ASan + Pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ephys-ops (editable + dev)
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+
+      - name: Build C11 Release shared library
+        run: |
+          cmake -S csrc -B csrc/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build csrc/build --config Release
+
+      - name: Build & run C11 ASan/UBSan fuzzer (Linux & Windows)
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -S csrc -B csrc/build_asan -DCMAKE_BUILD_TYPE=Release -DEPHYS_OPS_ENABLE_ASAN=ON -DEPHYS_OPS_BUILD_TESTS=ON
+          cmake --build csrc/build_asan --config Release --target test_c11_asan
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ASAN_DIR=$(dirname "$(find "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio" -name "clang_rt.asan_dynamic-x86_64.dll" 2>/dev/null | head -n 1)")
+            PATH="${ASAN_DIR}:${PATH}" ./csrc/build_asan/Release/test_c11_asan.exe
+          else
+            ./csrc/build_asan/test_c11_asan
+          fi
+
+      - name: Verify C11 native library, 2D & streaming APIs loaded, then run full pytest suite
+        run: |
+          python -c "from ephys_ops import has_native_c11, has_native_c11_stream, has_native_c11_2d; assert has_native_c11() and has_native_c11_stream() and has_native_c11_2d(), 'C11 DLL/SO or 2D/streaming API failed to load!'"
+          pytest -v tests/
+          ephys-ops info
+          ephys-ops quickcheck
+
+  pure-python-zero-compiler:
+    name: Pure-Python Fallback (No Compiler, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install & test with zero native C11 binary
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          python -c "from ephys_ops import has_native_c11; assert not has_native_c11()"
+          pytest -v tests/
+          ephys-ops info
+          ephys-ops quickcheck
+
+  spikeinterface-integrations:
+    name: Real SpikeInterface & ProbeInterface Integration (Ubuntu, Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build C11 native library & install with SpikeInterface/ProbeInterface
+        run: |
+          python -m pip install --upgrade pip
+          cmake -S csrc -B csrc/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build csrc/build --config Release
+          pip install -e ".[dev,integrations]"
+
+      - name: Run full suite + live SpikeInterface BasePreprocessor & ProbeInterface roundtrip
+        shell: bash
+        run: |
+          pytest -v tests/
+          python - <<'EOF'
+          import inspect
+          import numpy as np
+          import spikeinterface.core as si
+          from ephys_ops import JointWarburgSparseEraser, ProbeGeometry, remove_stim_artifacts_spikeinterface
+
+          rng = np.random.default_rng(7)
+          data = rng.normal(0.0, 20.0, size=(3000, 8)).astype(np.int16)
+          data[1022:1078, :] += (3000.0 * np.exp(-np.arange(56)[:, None] / 12.0)).astype(np.int16)
+          rec = si.NumpyRecording(traces_list=[data], sampling_frequency=30_000.0)
+          rec.set_channel_gains(0.195)
+          rec.set_channel_offsets(0.0)
+          rec = rec.set_probe(ProbeGeometry.neuropixels_1(8).to_probeinterface())
+
+          custom_eraser = JointWarburgSparseEraser(fs_hz=30_000.0, huber_delta_uv=20.0)
+          clean = remove_stim_artifacts_spikeinterface(
+              rec, [1000], spatial_common_mode=True, eraser=custom_eraser
+          )
+          sig = inspect.signature(clean.get_traces)
+          scale_kw = {"return_in_uV": True} if "return_in_uV" in sig.parameters else {"return_scaled": True}
+          tr_all = clean.get_traces(start_frame=980, end_frame=1100, **scale_kw)
+          tr_sub = clean.get_traces(start_frame=980, end_frame=1100, channel_indices=[0, 3], **scale_kw)
+          assert tr_all.shape == (120, 8) and tr_sub.shape == (120, 2)
+          assert np.allclose(tr_all[:, [0, 3]], tr_sub, atol=1e-4)
+          assert float(np.std(tr_all[45:95])) < 30.0
+          d = clean.to_dict()
+          assert d["kwargs"]["eraser_kwargs"]["huber_delta_uv"] == 20.0
+          print("Real SpikeInterface BasePreprocessor + slice(None) + CM + to_dict PASS")
+          EOF
+
+  wheel-packaging-smoke:
+    name: Native Wheel Packaging Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build native C11 binary, stage into wheel, and smoke-test clean install
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip build
+          python scripts/build_native.py --stage-wheel
+          python -m build --wheel --outdir dist/
+          python -m venv wheel_smoke_env
+          if [ -f wheel_smoke_env/bin/python ]; then VPY=wheel_smoke_env/bin/python; else VPY=wheel_smoke_env/Scripts/python.exe; fi
+          "$VPY" -m pip install dist/*.whl
+          "$VPY" -c "from ephys_ops import has_native_c11, has_native_c11_stream, has_native_c11_2d; assert has_native_c11() and has_native_c11_stream() and has_native_c11_2d()"
