@@ -193,6 +193,13 @@ for chunk in np.array_split(raw_ch_t, 10, axis=1):
 
 ---
 
+## Upcoming Ecosystem Integrations (Q1 2027 Roadmap)
+
+1. **Live `0-BP` Continual Decoder Plug-In ([`ephys-decode v0.2.0`](https://github.com/lun-lun-lun-lun/ephys-decode)):** Wire the FALCON EvalAI-verified, `< 1 mW`, `40×` real-time, drift-resistant `0-BP` neural decoder (`M2 #12 / 28`, `H1 #19 / 31`, `M1 #21 / 29`) directly downstream of `ClosedLoopEphysFrontEnd.process_chunk()` for end-to-end closed-loop spike extraction → continual decoding without GPU backpropagation.
+2. **Dedicated `Thunderhead` `-Adaptive` `0-BP` Repo Cartridge ([`Thunderhead`](https://github.com/lun-lun-lun-lun/Thunderhead)):** Maintain a hot-swappable `ephys_ops.pt` rank-16 plastic cartridge via `AdaptiveCartridgeRuntime` (`scripts/run_adaptive_cartridge_cli.py`, `0.00 MB` resting GPU slow mirrors, bit-exact `0.00 pp` forgetting) so a local `W4` `Qwen3.5-2B/4B` assistant stays continuously synced to `ephys-ops` APIs and C11/RTL hardware logs.
+
+---
+
 ## AI Assistance & Scientific Integrity Disclosure
 
 AI coding and research assistants were used during software prototyping, benchmark orchestration, adversarial auditing, and documentation drafting. Every algorithm, hardware constraint, baseline comparator, C11/ASan harness, unit test, biophysical control, and real-data metric reported in this repository was executed, audited, and verified directly against the committed code and public experimental datasets by the author, who assumes full responsibility for all claims.
